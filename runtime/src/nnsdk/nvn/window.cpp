@@ -717,7 +717,7 @@ namespace {
 class GridPacer {
 public:
     // Fills `when` for the frame about to be presented; false: present it untimed.
-    bool next(VkContext* c, nvn::Window& w, int64_t period_ns, VkPresentTimeGOOGLE& when) {
+    bool next(nvn::VkContext* c, nvn::Window& w, int64_t period_ns, VkPresentTimeGOOGLE& when) {
         if (NVN_FLAG("no_present_grid") || !c->display_timing) return false;
         if (w.swapchain != swap_) start(c, w.swapchain);
         frame_rate(w, period_ns);
@@ -757,7 +757,7 @@ private:
         clock_gettime(CLOCK_MONOTONIC, &ts);
         return static_cast<int64_t>(ts.tv_sec) * 1'000'000'000 + ts.tv_nsec;
     }
-    void start(VkContext* c, VkSwapchainKHR swap) {
+    void start(nvn::VkContext* c, VkSwapchainKHR swap) {
         swap_ = swap;
         last_ = 0;
         presents_ = 0;
@@ -767,7 +767,7 @@ private:
         refresh_ = 0;
         read_refresh(c, swap);
     }
-    void read_refresh(VkContext* c, VkSwapchainKHR swap) {
+    void read_refresh(nvn::VkContext* c, VkSwapchainKHR swap) {
         auto get = reinterpret_cast<PFN_vkGetRefreshCycleDurationGOOGLE>(
             vkGetDeviceProcAddr(c->device, "vkGetRefreshCycleDurationGOOGLE"));
         VkRefreshCycleDurationGOOGLE d{};
@@ -783,12 +783,12 @@ private:
     }
     // The panel may change its own mode after a window frame rate change (LTPO, thermal): read its period again every
     // 30 presents for 300, then every 600.
-    void requery(VkContext* c, VkSwapchainKHR swap) {
+    void requery(nvn::VkContext* c, VkSwapchainKHR swap) {
         read_refresh(c, swap);
         requery_at_ = presents_ + (presents_ < 300 ? 30 : 600);
     }
     // What the screen really did with the pictures we timed: move the grid by an eighth of how far each was off.
-    void drain(VkContext* c, VkSwapchainKHR swap) {
+    void drain(nvn::VkContext* c, VkSwapchainKHR swap) {
         if (!get_past_) return;
         uint32_t n = 0;
         get_past_(c->device, swap, &n, nullptr);
