@@ -2522,6 +2522,9 @@ private:
     // network only kOneShotBudgetUs a frame is spent that way; past it they go to the threads like the rest (a frame or
     // a few with something missing instead of a disconnect).
     static constexpr uint64_t kOneShotBudgetUs = 200000;
+    // Outside a network too: a frame builds first-time pipelines on NvnSubmit for at most this long (one that is slow, 140-440 ms
+    // on Turnip, still finishes; the next ones that frame go to the threads). <data>/no_pipeline_budget: no limit, as before.
+    static constexpr uint64_t kStableBudgetUs = 16000;
     uint64_t oneshot_frame_ = UINT64_MAX, oneshot_us_ = 0;  // (executor thread only)
     int known_slow_ = 0;
     bool known_off_ = false;
@@ -3072,7 +3075,6 @@ void Executor::compact_overlays() {
     // demás se pierde (se cuenta y, con watch_nan, se dice). <datos>/no_keep_overlays: como antes.
     constexpr uint64_t kKeepGpu = 1ull << 20, kKeepGpuBytes = 16ull << 20;
     uint64_t gpu_bytes = 0;
-    uint64_t shape_key = 0;  // what the image was made as (format, size, levels, usage): see reuse_stats_
     size_t gpu_kept = 0, gpu_lost = 0;
     {
         std::unordered_set<uint64_t> kept_at;
@@ -7709,11 +7711,12 @@ VkPipeline Executor::pipeline(const cmd::Draw& d, VkRenderPass rp, Layout& l, ui
             oneshot_frame_ = frame_;
             oneshot_us_ = 0;
         }
-        if (oneshot_us_ >= kOneShotBudgetUs && nnsdk::ldn_net::active()) {
+        const bool net = nnsdk::ldn_net::active();
+        if (oneshot_us_ >= (net ? kOneShotBudgetUs : kStableBudgetUs) && (net || !NVN_FLAG("no_pipeline_budget"))) {
             static int logged = 0;
             if (logged++ < 8)
-                NVN_LOG("pipelines: %llu ms on a first-time pass this frame while in a network, the rest to the threads\n",
-                        static_cast<unsigned long long>(oneshot_us_ / 1000));
+                NVN_LOG("pipelines: %llu ms on a first-time pass this frame%s, the rest to the threads\n",
+                        static_cast<unsigned long long>(oneshot_us_ / 1000), net ? " while in a network" : "");
             async = true;
         }
     }

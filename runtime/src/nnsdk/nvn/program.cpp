@@ -74,13 +74,52 @@ constexpr uint32_t kKeyVersion = 5;
 void start_warmup();  // (the shader warm-up, below)
 void record_shader(const nvn::ProgramStage& stage, size_t bound, uint64_t print);  // (the shader pack, below)
 
+// Where spirv.bin (and spirv_warm.done, the list of what the warm-up has put in it, which only means something with that
+// file) live: the app's own storage (<NIER_INTERNO>/shader_cache, /data/data/<app>/files): as with the ASTC cache, no FUSE layer
+// of the shared storage, which costs time on every open and read, and every translation is one read. <data>/spirv_cache_in_data_folder
+// (at start-up) keeps it in the data folder as before: it then survives a reinstall and can be copied to another phone
+// (an export zip carries it either way). Settings → Memory and shaders → Clear the SPIR-V cache empties it.
+std::string spirv_cache_dir() {
+    static const std::string dir = [] {
+        const char* data = getenv("NIER_DATA");
+        const std::string shared = data ? data : "/sdcard/NieR";
+        const char* app = getenv("NIER_INTERNO");
+        if (!app || !*app || NVN_FLAG("spirv_cache_in_data_folder")) return shared;
+        const std::string d = std::string(app) + "/shader_cache";
+        mkdir(d.c_str(), 0755);
+        return d;
+    }();
+    return dir;
+}
+
 void open_spirv_cache() {
     static std::once_flag once;
     std::call_once(once, [] {
         if (NVN_FLAG("no_spirv_cache")) return;
         const char* data = getenv("NIER_DATA");
-        const std::string dir = data ? data : "/sdcard/NieR";
-        nvn::spirv_cache::global().open(dir + "/spirv.bin", NVN_TRADUCTOR_HUELLA);
+        const std::string shared = data ? data : "/sdcard/NieR";
+        const std::string dir = spirv_cache_dir();
+        std::string legacy;
+        if (dir != shared) {
+            legacy = shared + "/spirv.bin";
+            // The warm-up list goes with it (a few hundred KB): moved if the new place has none
+            const std::string from = shared + "/spirv_warm.done", to = dir + "/spirv_warm.done";
+            if (access(to.c_str(), F_OK) != 0 && access(legacy.c_str(), F_OK) == 0) {
+                if (FILE* in = fopen(from.c_str(), "rb")) {
+                    if (FILE* out = fopen(to.c_str(), "wb")) {
+                        char buf[1 << 14];
+                        size_t n;
+                        bool ok = true;
+                        while (ok && (n = fread(buf, 1, sizeof buf, in)) > 0) ok = fwrite(buf, 1, n, out) == n;
+                        ok = fclose(out) == 0 && ok;
+                        if (!ok) unlink(to.c_str());
+                    }
+                    fclose(in);
+                    unlink(from.c_str());
+                }
+            }
+        }
+        nvn::spirv_cache::global().open(dir + "/spirv.bin", NVN_TRADUCTOR_HUELLA, legacy);
         start_warmup();
     });
 }
@@ -1212,9 +1251,9 @@ void warmup_loop(std::string dir, bool holding) {
         if (all.empty()) return;
     }
     // What earlier sessions did. An empty cache (first time, or another translator emptied it) starts the list over.
-    const std::string done_path = dir + "/spirv_warm.done";
+    const std::string done_path = spirv_cache_dir() + "/spirv_warm.done";
     std::unordered_set<uint64_t> done;
-    nvn::spirv_cache::global().wait_loaded(std::chrono::seconds(30));
+    nvn::spirv_cache::global().wait_loaded(std::chrono::seconds(120));  // (longer: a first start moves the old file here)
     if (nvn::spirv_cache::global().stats().loaded == 0) {
         unlink(done_path.c_str());
     } else if (FILE* f = fopen(done_path.c_str(), "rb")) {

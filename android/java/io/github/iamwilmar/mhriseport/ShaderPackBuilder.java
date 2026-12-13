@@ -213,7 +213,7 @@ final class ShaderPackBuilder {
             throw new IOException("no shaders found in the game files" + (unreadable > 0 ? " (" + unreadable + " files couldn't be read)" : ""));
         }
         Files.move(pack.toPath(), new File(data, ShaderPack.GAME).toPath(), StandardCopyOption.REPLACE_EXISTING);
-        new File(data, ShaderPack.DONE).delete();  // (the warm-up looks at the packs again)
+        ShaderPack.cacheFile(data, ShaderPack.DONE).delete();  // (the warm-up looks at the packs again)
         // (To check it found them all: the game's own count is about 2,685 SDF files, and 30,233 vertex, 21,475 pixel and
         // 11,271 compute shaders by control and code; two with the same code and different constants are one here)
         String said = String.format(Locale.ROOT, "%d shaders (%d vertex, %d pixel, %d compute, %d geometry, %d hull, %d domain) "

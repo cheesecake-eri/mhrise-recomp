@@ -78,7 +78,9 @@ public:
     Cache& operator=(const Cache&) = delete;
 
     // Empieza a leer el fichero en un hilo propio, que después escribe lo nuevo. Solo cuenta la primera llamada.
-    void open(const std::string& path, uint64_t build);
+    // legacy: where an earlier build kept it (the shared data folder, a FUSE mount); if there is one there and none at `path`, it
+    // is moved to `path` first (on the same thread, before the index is read) and the old one removed.
+    void open(const std::string& path, uint64_t build, const std::string& legacy = {});
     // La traducción con esa clave. Si el fichero aún se está leyendo, la primera vez espera como mucho 500 ms (una SD
     // atascada no para el frame más).
     bool find(const Key& key, nvnshader::Translated& out);
@@ -103,6 +105,7 @@ public:
     void wait_idle();
 
 private:
+    void migrate_legacy();
     void load();
     void write_loop();
 
@@ -114,7 +117,7 @@ private:
     bool opened_ = false, loaded_ = false, gave_up_ = false, stop_ = false, writing_ = false;
     int fd_ = -1, read_fd_ = -1;  // (read_fd_ stays open while the writer may give up on fd_)
     uint64_t file_bytes_ = 0, build_ = 0;
-    std::string path_;
+    std::string path_, legacy_;
     std::thread thread_;
     Stats stats_;
 };

@@ -169,16 +169,81 @@ Cache::~Cache() {
     if (read_fd_ >= 0) close(read_fd_);
 }
 
-void Cache::open(const std::string& path, uint64_t build) {
+void Cache::open(const std::string& path, uint64_t build, const std::string& legacy) {
     std::lock_guard lock(mutex_);
     if (opened_) return;
     opened_ = true;
     path_ = path;
+    legacy_ = legacy;
     build_ = build;
     thread_ = std::thread([this] {
+        migrate_legacy();
         load();
         write_loop();
     });
+}
+
+// The file an earlier build kept in the shared data folder, moved to the app's own storage (path_). Only when there is
+// none yet at path_; only when it is this translator's (a file from another one would be emptied by load() anyway: removed,
+// not copied); only with room for the copy (the free space it needs plus kMinFreeBytes, or it stays where it is and the
+// cache starts over). Copied in 1 MB steps to path_.moving and renamed over only when all of it arrived (rename can't
+// cross file systems), so a stop halfway leaves the old one whole and the next start tries again.
+void Cache::migrate_legacy() {
+    if (legacy_.empty() || legacy_ == path_ || access(path_.c_str(), F_OK) == 0) return;
+    const int in = ::open(legacy_.c_str(), O_RDONLY | O_CLOEXEC);
+    if (in < 0) return;
+    struct stat st {};
+    uint8_t header[kHeaderSize] = {};
+    uint32_t format = 0;
+    uint64_t build = 0;
+    const bool readable = fstat(in, &st) == 0 && static_cast<uint64_t>(st.st_size) >= kHeaderSize &&
+                          read_all(in, header, kHeaderSize, 0);
+    if (readable) {
+        memcpy(&format, header + 8, 4);
+        memcpy(&build, header + 16, 8);
+    }
+    if (!readable || memcmp(header, kMagic, 8) != 0 || format != kFormat || build != build_) {
+        close(in);
+        unlink(legacy_.c_str());  // another translator's (or broken): the load would empty it
+        NVN_LOG("caché de SPIR-V: la antigua %s era de otro traductor o estaba rota, borrada\n", legacy_.c_str());
+        return;
+    }
+    const uint64_t size = static_cast<uint64_t>(st.st_size);
+    struct statvfs fs {};
+    const std::string dir = path_.substr(0, path_.rfind('/'));
+    if (statvfs(dir.c_str(), &fs) == 0 &&
+        static_cast<uint64_t>(fs.f_bavail) * fs.f_frsize < size + kMinFreeBytes) {
+        close(in);
+        NVN_LOG("caché de SPIR-V: no hay sitio en %s para mover la de %llu MB; empieza de cero allí\n", dir.c_str(),
+                static_cast<unsigned long long>(size >> 20));
+        return;
+    }
+    const auto start = std::chrono::steady_clock::now();
+    const std::string tmp = path_ + ".moving";
+    const int out = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+    bool ok = out >= 0;
+    std::vector<uint8_t> buf(1 << 20);
+    for (uint64_t at = 0; ok && at < size;) {
+        const size_t n = static_cast<size_t>(std::min<uint64_t>(buf.size(), size - at));
+        ok = read_all(in, buf.data(), n, static_cast<off_t>(at)) && write_all(out, buf.data(), n, static_cast<off_t>(at));
+        at += n;
+    }
+    close(in);
+    if (out >= 0) {
+        ok = ok && fsync(out) == 0;
+        close(out);
+    }
+    if (ok && rename(tmp.c_str(), path_.c_str()) == 0) {
+        unlink(legacy_.c_str());
+        NVN_LOG("caché de SPIR-V: movida de %s a %s (%llu MB, %lld ms)\n", legacy_.c_str(), path_.c_str(),
+                static_cast<unsigned long long>(size >> 20),
+                static_cast<long long>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count()));
+    } else {
+        unlink(tmp.c_str());
+        NVN_LOG("caché de SPIR-V: no se pudo mover la de %s (%s); empieza de cero en %s\n", legacy_.c_str(), strerror(errno),
+                path_.c_str());
+    }
 }
 
 // The index: each record's header in turn, skipping its payload (its sum is checked when it's read). A header that

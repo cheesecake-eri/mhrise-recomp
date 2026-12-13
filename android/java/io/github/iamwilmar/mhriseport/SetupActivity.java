@@ -68,6 +68,7 @@ public final class SetupActivity extends Activity {
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        ShaderPack.init(this);
         chinese = SettingsMenu.usesChinese(this);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
     }

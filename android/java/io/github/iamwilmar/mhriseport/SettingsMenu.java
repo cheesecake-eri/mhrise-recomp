@@ -750,6 +750,7 @@ final class SettingsMenu {
     private void shaderPack() {
         File data = gameFolder(activity);
         if (data == null) return;
+        ShaderPack.init(activity);
         ShaderPack.Info pack = ShaderPack.installed(data);
         ShaderPack.Info whole = ShaderPack.read(new File(data, ShaderPack.GAME));
         long done = ShaderPack.done(data);
@@ -808,6 +809,17 @@ final class SettingsMenu {
                 () -> {
                     dialog.dismiss();
                     activity.exportShaders();
+                });
+        action(tr("Clear the SPIR-V cache", "清除 SPIR-V 缓存"),
+                tr("Deletes the translated shaders (", "删除已翻译的着色器（") + String.format(java.util.Locale.ROOT, "%.0f MB", ShaderPack.cacheBytes(data) / 1048576.0)
+                        + tr(") from the app's storage, where they are kept now (/data/data, not the game folder). They are built again "
+                        + "by the shader preparation at the next start, or as the shaders are used. Uninstalling the app deletes them too. "
+                        + "Put spirv_cache_in_data_folder in the game folder, and restart, to keep them there as before.",
+                        "）。着色器缓存现保存在应用存储中（而非游戏文件夹）。下次启动时由着色器准备重新生成，或在使用时生成；卸载应用也会删除。"),
+                () -> {
+                    ShaderPack.clearCache(data);
+                    dialog.dismiss();
+                    new SettingsMenu(activity, cfg).show();
                 });
         if (pack != null || whole != null)
             action(tr("Remove the shader packs", "移除着色器包"),
@@ -2611,7 +2623,7 @@ final class SettingsMenu {
     private static final String[] SWITCHES = {
         "ldn_mitm", "ldn_diagnostics",
         "60fps", "adreno_turbo", "fast_textures", "cutout", "system_bars", "cool_down", "no_hud_heat", "no_tight_barriers", "tight_barriers", "barrier_bits", "int_attribs", "gpu_unswizzle", "async_present", "pipeline_threads_1", "pipeline_threads_3", "pipeline_threads_4", "fg_target_60", "fg_target_90", "fg_target_120", "dynamic_state", "vertex_input_state",
-        "no_dynamic_state", "astc_cache_in_data_folder", "bc_astc", "aspect_16_10", "aspect_21_9", "aspect_4_3", "aspect_stretch", "stretch_16_9", "hud_stretch", "no_native_aspect", "bindless_arrays", "breadcrumbs",
+        "no_dynamic_state", "astc_cache_in_data_folder", "spirv_cache_in_data_folder", "bc_astc", "aspect_16_10", "aspect_21_9", "aspect_4_3", "aspect_stretch", "stretch_16_9", "hud_stretch", "no_native_aspect", "bindless_arrays", "breadcrumbs",
         "capture_button", "count_check", "depth_gequal", "dock_mode", "effects_lower", "effects_lowest", "fast_depth", "fps_20", "fps_25", "fps_40",
         "fps_45", "gpu_occlusion", "hud_battery", "hud_cpu", "hud_frametime", "hud_gpu", "hud_ram", "hud_shaders", "no_hud_battery", "no_hud_cpu",
         "no_hud_frametime", "no_hud_gpu", "no_hud_ram", "no_hud_shaders", "lsfg_no_guard", "keep_dead_functions", "log_lines", "low_memory", "no_format_lists", "memory_saver", "model_detail_high", "model_detail_low", "draw_distance_75", "draw_distance_50", "draw_distance_33", "draw_distance_25",

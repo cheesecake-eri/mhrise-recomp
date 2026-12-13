@@ -44,6 +44,59 @@ final class ShaderPack {
     static final String[] CACHES = {"spirv.bin", "pipelines_estado.bin", "pipelines_recent.bin"};
     private static final int CONTROL = 0x880, WARM_MIN = 8 << 10;  // (as the warm-up: computes from 8 KB)
 
+    // spirv.bin and spirv_warm.done live in the app's own storage (<files>/shader_cache, as the runtime's spirv_cache_dir in
+    // program.cpp), not in the shared data folder, unless <data>/spirv_cache_in_data_folder says otherwise. Set once by the
+    // activities (init); without it everything is in the data folder, where earlier builds kept them.
+    private static File appFiles;
+    static final String IN_DATA = "spirv_cache_in_data_folder";
+
+    static void init(android.content.Context c) {
+        appFiles = c.getFilesDir();
+    }
+
+    static File privateCacheDir() {
+        return appFiles != null ? new File(appFiles, "shader_cache") : null;
+    }
+
+    private static boolean inPrivate(File data) {
+        return appFiles != null && !new File(data, IN_DATA).exists();
+    }
+
+    // Where `name` (spirv.bin or spirv_warm.done) is: the app's storage, or the data folder if it is still only there (before
+    // the first start of a build that moves it) or that is where it is kept
+    static File cacheFile(File data, String name) {
+        if (!inPrivate(data)) return new File(data, name);
+        File mine = new File(privateCacheDir(), name), old = new File(data, name);
+        return !mine.exists() && old.exists() ? old : mine;
+    }
+
+    // A file to write: where the runtime will look for it
+    private static File cacheTarget(File data, String name) {
+        File dir = inPrivate(data) ? privateCacheDir() : data;
+        dir.mkdirs();
+        return new File(dir, name);
+    }
+
+    static long cacheBytes(File data) {
+        long bytes = 0;
+        for (File dir : new File[] {privateCacheDir(), data}) {
+            File f = dir != null ? new File(dir, "spirv.bin") : null;
+            if (f != null && f.isFile()) bytes += f.length();
+        }
+        return bytes;
+    }
+
+    // Settings → Clear the SPIR-V cache: the translations and the list of what the warm-up put in them, wherever they are.
+    // They are made again as the shaders are used, or by the shader preparation at the next start.
+    static void clearCache(File data) {
+        for (File dir : new File[] {privateCacheDir(), data}) {
+            if (dir == null) continue;
+            new File(dir, "spirv.bin").delete();
+            new File(dir, "spirv.bin.moving").delete();
+            new File(dir, DONE).delete();
+        }
+    }
+
     static final class Info {
         int shaders, computes, warm;  // warm: the computes the warm-up builds by default
         long bytes;
@@ -90,7 +143,7 @@ final class ShaderPack {
 
     // How many of the pack's shaders earlier sessions already built
     static long done(File data) {
-        return new File(data, DONE).length() / 8;
+        return cacheFile(data, DONE).length() / 8;
     }
 
     static String describe(Info i) {
@@ -189,9 +242,16 @@ final class ShaderPack {
                     }
                     for (String cache : CACHES) {
                         if (!cache.equals(name)) continue;
-                        File part = new File(data, cache + ".import");
+                        boolean spirv = cache.equals("spirv.bin");
+                        File target = spirv ? cacheTarget(data, cache) : new File(data, cache);
+                        File part = new File(target.getParentFile(), cache + ".import");
                         Files.copy(zip, part.toPath(), StandardCopyOption.REPLACE_EXISTING);
-                        Files.move(part.toPath(), new File(data, cache).toPath(), StandardCopyOption.REPLACE_EXISTING);
+                        Files.move(part.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                        if (spirv) {  // (the replaced one is the one the runtime will use; a copy left in the other place would be moved over it)
+                            File other = new File(data, cache);
+                            if (!other.equals(target)) other.delete();
+                            cacheFile(data, DONE).delete();  // (what the warm-up did went with the old one)
+                        }
                         caches++;
                     }
                 }
@@ -209,7 +269,7 @@ final class ShaderPack {
             } else {
                 int added = merge(temp, new File(data, NAME));
                 temp.delete();
-                if (added > 0) new File(data, DONE).delete();  // (the warm-up looks at the pack again)
+                if (added > 0) cacheFile(data, DONE).delete();  // (the warm-up looks at the pack again)
                 out = String.format(Locale.ROOT, "%d new shaders in the pack", added);
             }
         }
@@ -230,7 +290,7 @@ final class ShaderPack {
             System.arraycopy(CACHES, 0, names, 1, CACHES.length);
             byte[] buf = new byte[1 << 16];
             for (String name : names) {
-                File f = new File(data, name);
+                File f = name.equals("spirv.bin") ? cacheFile(data, name) : new File(data, name);
                 if (!f.isFile()) continue;
                 zip.putNextEntry(new ZipEntry(name));
                 try (InputStream in = new FileInputStream(f)) {
@@ -248,7 +308,7 @@ final class ShaderPack {
     }
 
     static boolean remove(File data) {
-        new File(data, DONE).delete();
+        cacheFile(data, DONE).delete();
         boolean game = new File(data, GAME).delete();
         return new File(data, NAME).delete() || game;
     }

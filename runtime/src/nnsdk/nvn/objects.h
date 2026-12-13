@@ -67,6 +67,7 @@ constexpr uint16_t kViewLevels = 1, kViewLayers = 2, kViewFormat = 4, kViewTarge
                    kViewSwizzle = 32;
 
 struct Texture {
+    uint64_t shape_key = 0;  // what the image was made as (format, size, levels, usage): see Executor::reuse_stats_
     // Único en toda la ejecución (nunca se reutiliza, al contrario que la dirección del objeto): clave de
     // las cachés de vistas. Cambia al reinicializar o finalizar la textura.
     uint64_t serial = 0;
