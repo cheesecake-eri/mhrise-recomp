@@ -669,6 +669,17 @@ bool apply_mask(const CriticalThread& t, const cpu_set_t& want, bool refreshing)
     if (sched_getaffinity(t.tid, sizeof now, &now) == 0 && CPU_EQUAL(&now, &want)) return true;
     if (sched_setaffinity(t.tid, sizeof want, &want) != 0) {
         if (errno == ESRCH) return false;
+        // EINVAL: none of those cores is allowed to the process now (Android's cpuset, or one is off: the top core often is
+        // while the app is in the background or the screen is changing): the big cores instead, as before the tiers
+        const CpuMasks& m = cpu_masks();
+        if (errno == EINVAL && m.usable && !CPU_EQUAL(&want, &m.big) && !CPU_EQUAL(&want, &m.all)) {
+            static std::atomic<bool> fallback_logged{false};
+            if (!fallback_logged.exchange(true))
+                printf("[nnsdk] afinidad: '%s' no admite %#llx (%s); núcleos grandes %#llx\n", t.name,
+                       static_cast<unsigned long long>(mask_bits(want)), strerror(errno),
+                       static_cast<unsigned long long>(mask_bits(m.big)));
+            if (CPU_EQUAL(&now, &m.big) || sched_setaffinity(t.tid, sizeof m.big, &m.big) == 0) return true;
+        }
         static std::atomic<bool> failed_logged{false};
         if (!failed_logged.exchange(true))
             printf("[nnsdk] afinidad: no se pudo poner la de '%s' (%s); se deja como está\n", t.name, strerror(errno));

@@ -94,6 +94,8 @@ final class ShaderPack {
             new File(dir, "spirv.bin").delete();
             new File(dir, "spirv.bin.moving").delete();
             new File(dir, DONE).delete();
+            new File(dir, "spirv_warm.bad").delete();
+            new File(dir, "spirv_warm.inflight").delete();
         }
     }
 

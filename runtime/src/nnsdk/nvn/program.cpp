@@ -10,6 +10,7 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -1261,10 +1262,46 @@ void warmup_loop(std::string dir, bool holding) {
         while (fread(&p, 8, 1, f) == 1) done.insert(p);
         fclose(f);
     }
+    // The shaders being translated when the last session died (a crash in the translator, not a stop from the player: those
+    // leave the same trace, and at most `threads` shaders are lost to it, which the game then translates itself) go on a list
+    // (spirv_warm.bad) the warm-up skips from then on, so one bad shader can't end every attempt at the preparation.
+    // spirv_warm.inflight holds one 8-byte slot per thread: the print it's on, 0 between shaders.
+    const std::string bad_path = spirv_cache_dir() + "/spirv_warm.bad", flight_path = spirv_cache_dir() + "/spirv_warm.inflight";
+    std::unordered_set<uint64_t> bad;
+    if (FILE* f = fopen(bad_path.c_str(), "rb")) {
+        uint64_t p;
+        while (fread(&p, 8, 1, f) == 1) bad.insert(p);
+        fclose(f);
+    }
+    if (FILE* f = fopen(flight_path.c_str(), "rb")) {
+        uint64_t p;
+        std::vector<uint64_t> suspects;
+        while (fread(&p, 8, 1, f) == 1)
+            if (p && !done.count(p) && bad.insert(p).second) suspects.push_back(p);
+        fclose(f);
+        if (!suspects.empty()) {
+            if (FILE* out = fopen(bad_path.c_str(), "ab")) {
+                fwrite(suspects.data(), 8, suspects.size(), out);
+                fclose(out);
+            }
+            std::string list;
+            char b[24];
+            for (uint64_t p : suspects) {
+                snprintf(b, sizeof b, " %016llx", static_cast<unsigned long long>(p));
+                list += b;
+            }
+            NVN_LOG("shader warm-up: %zu shaders were being translated when the last session ended, skipped from now on:%s\n",
+                    suspects.size(), list.c_str());
+        }
+    }
+    const int flight_fd = open(flight_path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    auto flight = [flight_fd](unsigned index, uint64_t print) {
+        if (flight_fd >= 0 && index < 16) (void)!pwrite(flight_fd, &print, 8, static_cast<off_t>(index) * 8);
+    };
     const bool everything = complete || NVN_FLAG("warmup_all");
     std::vector<PackShader> todo;
     for (const PackShader& s : all) {
-        if (done.count(s.print)) continue;
+        if (done.count(s.print) || bad.count(s.print)) continue;
         const bool wanted = s.stage == 5 ? (everything || s.size >= kWarmMin) : (everything || s.file == 0);
         if (wanted) todo.push_back(s);
     }
@@ -1338,6 +1375,7 @@ void warmup_loop(std::string dir, bool holding) {
                             static_cast<unsigned long long>(stats.file_bytes >> 20), finished.load(), todo.size());
                 break;
             }
+            flight(index, s.print);
             code.assign(s.size + 0x1000, 0);  // (and the 4 KB past the end a snapshot of the game's memory has)
             FILE* pack = packs[s.file];
             if (!pack || fseeko(pack, static_cast<off_t>(s.offset), SEEK_SET) != 0 ||
@@ -1351,7 +1389,17 @@ void warmup_loop(std::string dir, bool holding) {
             stage.code = reinterpret_cast<uint64_t>(code.data());
             stage.control = control.data();
             set_stage_constants(stage);
-            const bool ok = translate_stage(stage, ~0ull, 0, code.size()) && stage.print == s.print;
+            bool ok = false;
+            try {
+                ok = translate_stage(stage, ~0ull, 0, code.size()) && stage.print == s.print;
+            } catch (const std::exception& e) {
+                NVN_LOG("shader warm-up: %016llx (stage %d, %u bytes) threw: %s\n", static_cast<unsigned long long>(s.print),
+                        static_cast<int>(s.stage), static_cast<unsigned>(s.size), e.what());
+            } catch (...) {
+                NVN_LOG("shader warm-up: %016llx (stage %d, %u bytes) threw something\n", static_cast<unsigned long long>(s.print),
+                        static_cast<int>(s.stage), static_cast<unsigned>(s.size));
+            }
+            flight(index, 0);
             if (const nvn::VkContext* c = nvn::vk()) {
                 if (stage.module) vkDestroyShaderModule(c->device, stage.module, nullptr);
                 if (stage.stripped_module) vkDestroyShaderModule(c->device, stage.stripped_module, nullptr);
@@ -1372,6 +1420,7 @@ void warmup_loop(std::string dir, bool holding) {
                         static_cast<unsigned long long>(nvn::spirv_cache::global().stats().file_bytes >> 20));
             if (!fast) std::this_thread::sleep_for(std::chrono::milliseconds(s.stage == 5 ? 50 : 10));
         }
+        flight(index, 0);
         for (FILE* f : packs)
             if (f) fclose(f);
     };
@@ -1380,6 +1429,7 @@ void warmup_loop(std::string dir, bool holding) {
     work(0);
     for (std::thread& t : helpers) t.join();
     if (done_file) fclose(done_file);
+    if (flight_fd >= 0) close(flight_fd);
     write_prep(finished.load(), todo.size());
     NVN_LOG("shader warm-up: finished, %zu of %zu in %.0f s\n", finished.load(), todo.size(),
             std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
