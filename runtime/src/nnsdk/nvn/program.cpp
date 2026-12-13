@@ -981,12 +981,12 @@ void prefetch(uint64_t code, const void* control) {
 // game's pack too), the biggest first, then the graphics shaders this player has seen (the first pack). The prints done
 // go in <data>/spirv_warm.done (started over with an empty cache), so a new session carries on where the last stopped.
 // Settings → Memory and shaders → Shader preparation:
-//  - Background (default): one thread on the slow cores at the lowest priority, a minute after the start, a pause
+//  - Background (<data>/shader_warmup_background): one thread on the slow cores at the lowest priority, a minute after the start, a pause
 //    between shaders, only with 1.5 GB free (2 GB for the biggest).
 //  - Fast (<data>/shader_warmup_fast): 5 s after the start (the title screen), 2-4 threads at low priority on any core,
 //    no pauses, while there's 1 GB free (it pauses below that). Translations only, no pipelines: no GPU memory, and
 //    spirv.bin keeps only its index in RAM (spirv_cache.h).
-//  - Complete (<data>/shader_warmup_all): Fast, and every shader of both packs as <data>/warmup_all asks: nothing is
+//  - Complete (default; <data>/shader_warmup_all): Fast, and every shader of both packs as <data>/warmup_all asks: nothing is
 //    left to translate in the middle of a hunt, so no draw is left out waiting for its shader.
 //  - Off (<data>/no_shader_warmup, live): paused.
 // It goes on until every shader of the list is in spirv.bin, which has no size limit (spirv_cache.h); it only stops if
@@ -1124,15 +1124,68 @@ void record_shader(const nvn::ProgramStage& stage, size_t bound, uint64_t print)
     g_pack_cv.notify_one();
 }
 
-void warmup_loop(std::string dir) {
+// --- The start-up hold: the game waits while the shaders are prepared ---
+// With Complete or Fast preparation the first program the game makes waits (start_warmup) until the warm-up has gone through
+// its list, so every shader is in spirv.bin before the first draw, as Peanuts' "Preparing shaders" screen does. The app
+// (GameActivity, ShaderPrepDialog) shows the progress from <data>/shader_prep.txt ("done total") and writes
+// <data>/shader_prep_skip if the player skips; the hold also lets go on its own if nothing is finished for three minutes
+// (no memory to work in, say). Nothing is held when there's nothing left to translate. <data>/no_shader_hold: no hold
+// (the warm-up then runs in the background as before).
+std::mutex g_hold_mutex;
+std::condition_variable g_hold_cv;
+bool g_hold_released = true;
+std::atomic<int64_t> g_prep_last_ms{0};
+
+int64_t steady_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+bool hold_released() {
+    std::lock_guard lock(g_hold_mutex);
+    return g_hold_released;
+}
+void hold_release() {
+    {
+        std::lock_guard lock(g_hold_mutex);
+        g_hold_released = true;
+    }
+    g_hold_cv.notify_all();
+}
+bool prep_skipped() { return access((data_dir() + "/shader_prep_skip").c_str(), F_OK) == 0; }
+void write_prep(size_t done, size_t total) {
+    g_prep_last_ms = steady_ms();
+    const std::string path = data_dir() + "/shader_prep.txt", temp = path + ".tmp";
+    if (FILE* f = fopen(temp.c_str(), "w")) {
+        fprintf(f, "%zu %zu\n", done, total);
+        fclose(f);
+        rename(temp.c_str(), path.c_str());
+    }
+}
+// Whether this start's preparation is the kind that holds the game (Complete or Fast, with a pack to read)
+bool prep_holds() {
+    if (NVN_FLAG("no_shader_warmup") || NVN_FLAG("no_shader_hold")) return false;
+    return NVN_FLAG("shader_warmup_all") || NVN_FLAG("shader_warmup_fast") || !NVN_FLAG("shader_warmup_background");
+}
+
+void warmup_loop(std::string dir, bool holding) {
     pthread_setname_np(pthread_self(), "ShaderWarmup");
-    const bool complete = NVN_FLAG("shader_warmup_all");  // Settings → Shader preparation → Complete: fast, and every shader
+    // Settings → Shader preparation: Complete (the default, what's left when none of the others is picked) is Fast and every
+    // shader of both packs; it ends by itself when they're all in spirv.bin. Fast is the same without the game's whole pack,
+    // Background is one slow thread (shader_warmup_background), Off pauses it.
+    const bool complete = NVN_FLAG("shader_warmup_all") ||
+                          (!NVN_FLAG("shader_warmup_fast") && !NVN_FLAG("shader_warmup_background"));
     const bool fast = complete || NVN_FLAG("shader_warmup_fast");
-    setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 19);
-    nvn::pin_background_thread();
+    struct Release {  // (every way out of here lets the game go)
+        ~Release() { hold_release(); }
+    } release_on_exit;
+    if (!holding) {
+        setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 19);
+        nvn::pin_background_thread();
+    }
     t_prefetch = true;  // (failures are not counted or dumped)
     t_warm = true;      // (nor logged one by one, nor recorded)
-    std::this_thread::sleep_for(std::chrono::seconds(fast ? 5 : 60));  // after the start, which loads plenty of its own
+    // After the start, which loads plenty of its own (a held game has nothing else going on: straight away)
+    if (!holding) std::this_thread::sleep_for(std::chrono::seconds(fast ? 5 : 60));
+    else if (!nvn::vk()) return;  // (translations depend on the GPU: no device, nothing to prepare)
     // The player's pack first, then the game's whole one; each shader once
     const std::string paths[2] = {dir + kPackName, dir + kGamePackName};
     std::vector<PackShader> all;
@@ -1184,10 +1237,11 @@ void warmup_loop(std::string dir) {
         return a.stage == 5 && a.size > b.size;
     });
     const unsigned cores = std::max(1u, std::thread::hardware_concurrency());
-    const unsigned threads = fast ? std::clamp(cores / 2, 2u, 4u) : 1u;
+    const unsigned threads = holding ? std::clamp(cores > 2 ? cores - 2 : 1u, 2u, 6u) : fast ? std::clamp(cores / 2, 2u, 4u) : 1u;
     NVN_LOG("shader warm-up (%s, %u thread%s): %zu shaders to build from the shader packs (%zu done before)\n",
             fast ? "fast" : "background", threads, threads == 1 ? "" : "s", todo.size(), done.size());
     FILE* done_file = fopen(done_path.c_str(), "ab");
+    write_prep(0, todo.size());
     const auto start = std::chrono::steady_clock::now();
     std::atomic<size_t> next{0}, finished{0}, failed{0};
     std::atomic<bool> stop{false};
@@ -1198,18 +1252,46 @@ void warmup_loop(std::string dir) {
             t_prefetch = true;
             t_warm = true;
         }
-        // Fast: low priority but not the lowest, and any core; background: the lowest, on the slow cores (set above)
-        if (fast) setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 10);
-        else if (index) nvn::pin_background_thread();
+        // Fast: low priority but not the lowest, and any core; background: the lowest, on the slow cores (set above).
+        // Held: full priority until the game is let go
+        bool lowered = false;
+        // Jugando (no en la pantalla de espera): núcleos pequeños además de la prioridad baja, para no quitarle tiempo
+        // a los hilos del juego (el ajuste `no_warmup_little` lo deja en cualquier núcleo, como antes).
+        const bool little = !NVN_FLAG("no_warmup_little");
+        if (fast && !holding) {
+            setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 10);
+            if (little) nvn::pin_background_thread();
+        } else if (!fast && index) nvn::pin_background_thread();
+        // Tras un frame tarde, esperar (en trozos de 200 ms, 5 s como mucho por shader) a que el juego respire; nunca mientras
+        // la pantalla de espera retiene al juego.
+        auto yield_to_game = [&] {
+            if (holding && !lowered) return;
+            for (int i = 0; i < 25 && !stop.load() && !NVN_FLAG("no_warmup_throttle"); i++) {
+                const int64_t late = nvn::g_drop_stats.last_late_ns.load(std::memory_order_relaxed);
+                const int64_t t = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                      std::chrono::steady_clock::now().time_since_epoch()).count();
+                if (!late || t - late > 1'500'000'000) return;
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+            }
+        };
         FILE* packs[2] = {fopen(paths[0].c_str(), "rb"), fopen(paths[1].c_str(), "rb")};
         std::vector<uint8_t> control(kPackControl), code;
         for (;;) {
             const size_t k = next.fetch_add(1);
             if (k >= todo.size() || stop.load()) break;
             const PackShader& s = todo[k];
+            if (holding && !lowered && (hold_released() || ((k & 31) == 0 && prep_skipped()))) {
+                hold_release();  // skipped or finished elsewhere: on in the background, as Fast does
+                setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 10);
+                if (fast && little) nvn::pin_background_thread();
+                lowered = true;
+            }
+            yield_to_game();
             const long need = fast ? 1024 : (s.size > 128 * 1024 ? 2048 : 1536);
-            while (NVN_FLAG("no_shader_warmup") || available_mb() < need)
+            while (NVN_FLAG("no_shader_warmup") || available_mb() < need) {
                 std::this_thread::sleep_for(std::chrono::seconds(fast ? 2 : 5));
+                if (holding && prep_skipped()) hold_release();
+            }
             if (const auto stats = nvn::spirv_cache::global().stats(); stats.full) {
                 if (!stop.exchange(true))
                     NVN_LOG("shader warm-up: spirv.bin can't take more at %llu MB (storage short of room), stopped "
@@ -1241,9 +1323,10 @@ void warmup_loop(std::string dir) {
                 std::lock_guard lock(done_mutex);
                 if (done_file) {
                     fwrite(&s.print, 8, 1, done_file);
-                    fflush(done_file);
+                    if (n % 25 == 0 || n == todo.size()) fflush(done_file);  // el resto, al cerrar: se rehace lo que falte
                 }
             }
+            if (n % 25 == 0 || n == todo.size()) write_prep(n, todo.size());
             if (n % 200 == 0 || n == todo.size())
                 NVN_LOG("shader warm-up: %zu/%zu (%zu failed), %.0f s, spirv.bin %llu MB\n", n, todo.size(), failed.load(),
                         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(),
@@ -1258,13 +1341,37 @@ void warmup_loop(std::string dir) {
     work(0);
     for (std::thread& t : helpers) t.join();
     if (done_file) fclose(done_file);
+    write_prep(finished.load(), todo.size());
+    NVN_LOG("shader warm-up: finished, %zu of %zu in %.0f s\n", finished.load(), todo.size(),
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
 }
 
 void start_warmup() {
     if (NVN_FLAG("no_spirv_cache")) return;
     const std::string dir = data_dir();
     if (access((dir + kPackName).c_str(), R_OK) != 0 && access((dir + kGamePackName).c_str(), R_OK) != 0) return;
-    std::thread(warmup_loop, dir).detach();  // lives as long as the process
+    unlink((dir + "/shader_prep_skip").c_str());  // (a skip is for one start)
+    const bool holding = prep_holds();
+    if (holding) {
+        std::lock_guard lock(g_hold_mutex);
+        g_hold_released = false;
+    }
+    write_prep(0, 0);
+    std::thread(warmup_loop, dir, holding).detach();  // lives as long as the process
+    if (!holding) return;
+    // The game's thread waits here: until the list is done, the player skips, or nothing has finished for three minutes
+    NVN_LOG("shader preparation: the game waits for it (Skip in the app starts it without)\n");
+    std::unique_lock lock(g_hold_mutex);
+    while (!g_hold_released) {
+        g_hold_cv.wait_for(lock, std::chrono::seconds(1));
+        if (g_hold_released) break;
+        if (prep_skipped()) break;
+        if (steady_ms() - g_prep_last_ms.load() > 180000) {
+            NVN_LOG("shader preparation: nothing finished for 3 minutes, the game goes on\n");
+            break;
+        }
+    }
+    g_hold_released = true;
 }
 
 // --- Graphics shaders translated in the background ---

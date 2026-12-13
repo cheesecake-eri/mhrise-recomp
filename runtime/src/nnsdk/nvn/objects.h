@@ -280,6 +280,9 @@ struct DropStats {
     std::atomic<uint64_t> pipelines_known{0}, pipelines_known_ns{0};  // already recorded: made in NvnSubmit, not on the threads
     std::atomic<uint64_t> translated_live{0}, translated_live_ns{0};  // traducciones (no de la caché) en NvnSubmit
     std::atomic<uint64_t> prefetched{0}, prefetch_ns{0};             // las del hilo de la precarga
+    // Cuándo (steady_clock, ns) fue el último frame de más de 40 ms entre dos presentaciones: los hilos de la precarga
+    // de shaders se detienen un rato tras él para no competir con el juego (no se pone a cero en el log).
+    std::atomic<int64_t> last_late_ns{0};
     std::mutex slow_mutex;      // el envío más lento del tramo (de 40 ms o más) y en qué se le fue el tiempo
     uint64_t slow_ns = 0;
     std::string slow_summary;

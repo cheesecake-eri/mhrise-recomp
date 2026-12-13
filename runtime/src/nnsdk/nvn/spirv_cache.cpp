@@ -337,11 +337,12 @@ bool Cache::find(const Key& key, nvnshader::Translated& out) {
     const uint32_t length = it->second.second;
     const int fd = read_fd_;
     lock.unlock();
-    std::vector<uint8_t> bytes(length);
+    // Una sola lectura (suma de 8 bytes + datos, contiguos): en el almacenamiento compartido (FUSE) cada llamada cuesta.
+    std::vector<uint8_t> bytes(static_cast<size_t>(length) + 8);
     uint64_t sum = 0;
-    const bool ok = read_all(fd, reinterpret_cast<uint8_t*>(&sum), 8, static_cast<off_t>(offset - 8)) &&
-                    read_all(fd, bytes.data(), length, static_cast<off_t>(offset)) &&
-                    fnv(bytes.data(), length) == sum && deserialize(bytes.data(), length, out);
+    const bool ok = read_all(fd, bytes.data(), bytes.size(), static_cast<off_t>(offset - 8)) &&
+                    (memcpy(&sum, bytes.data(), 8), fnv(bytes.data() + 8, length) == sum) &&
+                    deserialize(bytes.data() + 8, length, out);
     lock.lock();
     if (!ok) {  // a broken record: forgotten, so a new translation of it is written again
         if (const auto again = index_.find(key); again != index_.end() && again->second.first == offset) index_.erase(again);

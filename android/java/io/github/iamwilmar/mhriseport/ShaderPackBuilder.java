@@ -130,6 +130,7 @@ final class ShaderPackBuilder {
         Set<Long> seen = new HashSet<>();
         int count = 0, sdf = 0, programs = 0, computes = 0, unreadable = 0;
         int[] byStage = new int[6];  // vertex, hull, domain, geometry, pixel, compute
+        Set<Long> controls = new HashSet<>();  // distinct control sections: how Peanuts counts (it keys on the control's hash)
         Inflater inflater = new Inflater(true);
         ByteBuffer packed = null;
         RandomAccessFile in = null;
@@ -175,6 +176,11 @@ final class ShaderPackBuilder {
                     long end = at + CONTROL + codeSize;
                     if (end > whole.length) continue;
                     programs++;
+                    {
+                        long c = 0xcbf29ce484222325L;
+                        for (int k = 0; k < CONTROL; k++) c = (c ^ (whole[at + k] & 0xFF)) * 0x100000001b3L;
+                        controls.add(c);
+                    }
                     int stage = b.getInt(at + 0x714);
                     long begin = b.getInt(at + 0x700) & 0xFFFFFFFFL;
                     if (begin == 0 || begin > codeSize || stage < 0 || stage > 5) continue;
@@ -211,8 +217,8 @@ final class ShaderPackBuilder {
         // (To check it found them all: the game's own count is about 2,685 SDF files, and 30,233 vertex, 21,475 pixel and
         // 11,271 compute shaders by control and code; two with the same code and different constants are one here)
         String said = String.format(Locale.ROOT, "%d shaders (%d vertex, %d pixel, %d compute, %d geometry, %d hull, %d domain) "
-                        + "from %d SDF files in %d paks, %.0f s", count, byStage[0], byStage[4], byStage[5], byStage[3],
-                byStage[1], byStage[2], sdf, paks.size(), (System.currentTimeMillis() - start) / 1000.0)
+                        + "from %d SDF files in %d paks (%d programs read, %d distinct control sections), %.0f s", count, byStage[0],
+                byStage[4], byStage[5], byStage[3], byStage[1], byStage[2], sdf, paks.size(), programs, controls.size(), (System.currentTimeMillis() - start) / 1000.0)
                 + (unreadable > 0 ? ", " + unreadable + " files that couldn't be read" : "");
         writeMarker(data, said);
         return said;

@@ -1914,6 +1914,12 @@ private:
     bool image_base_120_ = true;  // <datos>/image_base_128: las imágenes de gráficos desde c2[0x128], como antes
     VkSampler default_sampler_ = VK_NULL_HANDLE;
     uint32_t allocations_ = 0;
+    // Measuring, not changing anything: how many of the images made were the same shape as one let go in the last 10 s.
+    // That's what an image pool would catch; if it's a small share of the images, a pool isn't worth the risk.
+    struct ReuseStats {
+        std::unordered_map<uint64_t, uint64_t> freed;  // shape -> the frame it was let go
+        uint64_t made = 0, made_bytes = 0, again = 0, again_bytes = 0;
+    } reuse_stats_;
     BufferCache buffer_cache_;
     // Uniform/storage buffers ya copiados en el envío en curso: el juego no puede cambiar esa memoria
     // hasta que la GPU lo ejecute, así que varios draws que enlazan el mismo rango comparten la copia.
@@ -3066,6 +3072,7 @@ void Executor::compact_overlays() {
     // demás se pierde (se cuenta y, con watch_nan, se dice). <datos>/no_keep_overlays: como antes.
     constexpr uint64_t kKeepGpu = 1ull << 20, kKeepGpuBytes = 16ull << 20;
     uint64_t gpu_bytes = 0;
+    uint64_t shape_key = 0;  // what the image was made as (format, size, levels, usage): see reuse_stats_
     size_t gpu_kept = 0, gpu_lost = 0;
     {
         std::unordered_set<uint64_t> kept_at;
@@ -3436,6 +3443,10 @@ void Executor::retire_texture(Texture& t) {
     pending_clears_.erase(std::remove_if(pending_clears_.begin(), pending_clears_.end(),
                                          [&](const PendingClear& p) { return p.texture == &t; }),
                           pending_clears_.end());
+    if (t.shape_key && t.memory.memory) {
+        if (reuse_stats_.freed.size() > 4096) reuse_stats_.freed.clear();
+        reuse_stats_.freed[t.shape_key] = frame_;
+    }
     if (t.image || t.memory.memory) {
         Retired r;
         r.serial = t.serial;
@@ -4319,6 +4330,26 @@ bool Executor::ensure_image(Texture& t, VkCommandBuffer cmd) {
     t.gpu_bytes = req.size;
     g_texture_gpu_bytes += req.size;
     g_texture_gpu_images++;
+    {
+        uint64_t key = 0xcbf29ce484222325ULL;
+        const uint64_t parts[] = {static_cast<uint64_t>(ii.format),    ii.extent.width,     ii.extent.height,
+                                  ii.extent.depth,                    ii.mipLevels,         ii.arrayLayers,
+                                  static_cast<uint64_t>(ii.samples),  ii.usage,             ii.flags,
+                                  static_cast<uint64_t>(ii.imageType)};
+        for (uint64_t part : parts) key = (key ^ part) * 0x100000001b3ULL;
+        t.shape_key = key ? key : 1;
+        reuse_stats_.made++;
+        reuse_stats_.made_bytes += req.size;
+        if (auto it = reuse_stats_.freed.find(t.shape_key); it != reuse_stats_.freed.end() && frame_ - it->second < 600) {
+            reuse_stats_.again++;
+            reuse_stats_.again_bytes += req.size;
+        }
+    }
+    if (allocations_ % 500 == 499)
+        NVN_LOG("%u images made so far; %llu of the last %llu (%llu of %llu MB) were the same shape as one let go in the last 10 s\n",
+                allocations_ + 1, static_cast<unsigned long long>(reuse_stats_.again),
+                static_cast<unsigned long long>(reuse_stats_.made), static_cast<unsigned long long>(reuse_stats_.again_bytes >> 20),
+                static_cast<unsigned long long>(reuse_stats_.made_bytes >> 20));
     if (++allocations_ % 500 == 0)
         NVN_LOG("%u imágenes creadas; vivas %llu, %llu MB\n", allocations_, (unsigned long long)g_texture_gpu_images.load(),
                 (unsigned long long)(g_texture_gpu_bytes.load() >> 20));
@@ -12733,11 +12764,14 @@ void Executor::warm_up() {
         }
         return r.ok && (!module || r.module) ? &r : nullptr;
     };
+    // "Complete" shader preparation wants every pipeline the game has ever made here, not just the first kWarmMax (the
+    // available-memory check below still stops it)
+    const size_t warm_max = NVN_FLAG("shader_warmup_all") ? SIZE_MAX : kWarmMax;
     size_t created = 0, missing = 0, taken = 0, failed = 0, slow = 0, done = 0;
     double slow_ms = 0;
     bool low_memory = false;
     for (PipelineRecord rec : records) {
-        if (created >= kWarmMax) break;
+        if (created >= warm_max) break;
         // (recorded with or without extended dynamic state: keyed as this run keys them, so the ones that now share a
         // pipeline make it once)
         if (rec.kind == 0 && vk()->extended_dynamic_state) normalize_dynamic(rec.key);

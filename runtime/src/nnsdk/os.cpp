@@ -9,6 +9,7 @@
 #include <pthread.h>
 #include <sched.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -530,7 +531,9 @@ Result allocate_tls_slot(TlsSlot* slot, TlsDestructor destructor, bool sdk) {
 // desde el hilo que presenta, y lo aplica a todos (sched_setaffinity admite el tid de otro hilo del proceso).
 struct CpuMasks {
     cpu_set_t big, all;
+    cpu_set_t prime, mid;  // big por dentro: los de la frecuencia máxima, y los demás grandes a 3/4 de ella o más
     bool usable = false;  // hay núcleos de al menos dos frecuencias máximas
+    bool tiered = false;  // y, dentro de los grandes, un nivel superior (1+ núcleos) y uno medio (2+): ver desired_mask
 };
 
 uint64_t mask_bits(const cpu_set_t& set) {  // los 64 primeros, para el log
@@ -545,6 +548,8 @@ const CpuMasks& cpu_masks() {
         CpuMasks m;
         CPU_ZERO(&m.big);
         CPU_ZERO(&m.all);
+        CPU_ZERO(&m.prime);
+        CPU_ZERO(&m.mid);
         const long n = std::min<long>(sysconf(_SC_NPROCESSORS_CONF), 64);
         std::vector<unsigned long> freq(n > 0 ? n : 0, 0);
         unsigned long lowest = ~0ul;
@@ -563,6 +568,20 @@ const CpuMasks& cpu_masks() {
         // Con menos de 3 rápidos (los 2+6 de muchos MediaTek: Helio G99, Dimensity 700…) los tres hilos críticos y lo que
         // heredan se pisaban en dos núcleos: mejor que el planificador los reparta.
         m.usable = CPU_COUNT(&m.big) >= 3;
+        // Tres niveles, como Peanuts Native: el hilo más cargado solo en el núcleo (o núcleos) de la frecuencia máxima y los
+        // demás críticos en los medios (a 3/4 de ella o más), sin los pequeños. Un SD 7+ Gen 2 (1 X2 + 3 A710 + 4 A510):
+        // prime cpu7, mid cpu4-6. Sin nivel superior distinto del medio, o con menos de 2 medios, se queda en big.
+        unsigned long top = 0;
+        for (int cpu = 0; cpu < n; cpu++) top = std::max(top, freq[cpu]);
+        for (int cpu = 0; cpu < n; cpu++) {
+            if (!freq[cpu] || !CPU_ISSET(cpu, &m.big)) continue;
+            if (freq[cpu] == top) CPU_SET(cpu, &m.prime);
+            else if (freq[cpu] * 4 >= top * 3) CPU_SET(cpu, &m.mid);
+        }
+        m.tiered = m.usable && CPU_COUNT(&m.prime) >= 1 && CPU_COUNT(&m.mid) >= 2;
+        if (m.tiered)
+            printf("[nnsdk] afinidad por niveles: primero %#llx, medios %#llx (no_core_tiers: sin niveles)\n",
+                   static_cast<unsigned long long>(mask_bits(m.prime)), static_cast<unsigned long long>(mask_bits(m.mid)));
         printf("[nnsdk] afinidad: núcleos grandes %#llx de %#llx%s\n", static_cast<unsigned long long>(mask_bits(m.big)),
                static_cast<unsigned long long>(mask_bits(m.all)),
                m.usable ? "" : CPU_COUNT(&m.big) ? " (menos de 3 rápidos: no se usa)" : " (todos iguales o sin datos: no se usa)");
@@ -576,11 +595,72 @@ bool affinity_off() { return NVN_FLAG("no_affinity"); }
 struct CriticalThread {
     pid_t tid;
     char name[16];
+    uint64_t run_ns = 0;  // CPU acumulada la última vez que se miró (/proc/self/task/<tid>/schedstat)
+    double load = 0;      // media móvil de su CPU, en núcleos (1.0 = un núcleo entero)
 };
 std::mutex g_critical_m;
 std::vector<CriticalThread> g_critical;
 std::atomic<bool> g_any_critical{false};
 thread_local bool t_critical = false;
+
+// Quién es el hilo más cargado de los críticos (el que va solo al nivel superior): el que más CPU lleva (load, media móvil),
+// con histéresis para que no salte de uno a otro; hasta que haya datos, NvnSubmit (el ejecutor: 22-28 ms de cada frame
+// de 33 en las escenas pesadas de MH Rise). Con g_critical_m.
+pid_t g_heavy_tid = 0;
+
+const cpu_set_t& desired_mask(const CpuMasks& m, const CriticalThread& t, bool off) {
+    if (off) return m.all;
+    if (!m.tiered || NVN_FLAG("no_core_tiers")) return m.big;
+    if (g_heavy_tid ? t.tid == g_heavy_tid : strcmp(t.name, "NvnSubmit") == 0) return m.prime;
+    return m.mid;
+}
+
+// Una vez por segundo (refresh_critical_threads): la CPU de cada hilo crítico desde la vez anterior, y a quién le toca el
+// nivel superior. Cambia solo si otro lleva más de 1,3 veces la carga del actual durante la media móvil (~5 s).
+void update_heavy_thread(double dt_s) {
+    if (dt_s <= 0) return;
+    CriticalThread* best = nullptr;
+    CriticalThread* current = nullptr;
+    for (CriticalThread& t : g_critical) {
+        char path[64];
+        snprintf(path, sizeof path, "/proc/self/task/%d/schedstat", static_cast<int>(t.tid));
+        uint64_t run = 0;
+        if (FILE* f = fopen(path, "r")) {
+            if (fscanf(f, "%lu", &run) != 1) run = 0;
+            fclose(f);
+        }
+        if (t.run_ns && run >= t.run_ns) t.load = t.load * 0.8 + 0.2 * (static_cast<double>(run - t.run_ns) / 1e9 / dt_s);
+        t.run_ns = run;
+        if (!best || t.load > best->load) best = &t;
+        if (t.tid == g_heavy_tid) current = &t;
+    }
+    if (!best) return;
+    if (!current && g_heavy_tid) g_heavy_tid = 0;  // el hilo ya no está: otra vez por el nombre hasta que haya datos
+    if (!g_heavy_tid) {
+        for (const CriticalThread& t : g_critical)
+            if (strcmp(t.name, "NvnSubmit") == 0) g_heavy_tid = t.tid;
+        current = nullptr;
+        for (CriticalThread& t : g_critical)
+            if (t.tid == g_heavy_tid) current = &t;
+    }
+    if (best->load > 0.05 && (!current || (best != current && best->load > current->load * 1.3))) {
+        printf("[nnsdk] afinidad: el hilo más cargado pasa a ser '%s' (%.2f núcleos)%s\n", best->name, best->load,
+               current ? (std::string(", antes '") + current->name + "' " + std::to_string(current->load).substr(0, 4)).c_str() : "");
+        g_heavy_tid = best->tid;
+    }
+    static int64_t last_log = 0;
+    const int64_t now = now_ns();
+    if (now - last_log >= 60'000'000'000) {  // una vez por minuto: cuánto trabaja cada uno
+        last_log = now;
+        std::string s;
+        for (const CriticalThread& t : g_critical) {
+            char b[64];
+            snprintf(b, sizeof b, "%s%s %.2f", s.empty() ? "" : ", ", t.name, t.load);
+            s += b;
+        }
+        printf("[nnsdk] CPU de los hilos críticos (núcleos): %s; nivel superior: tid %d\n", s.c_str(), static_cast<int>(g_heavy_tid));
+    }
+}
 
 // Pone la máscara si no la tiene ya; false si el hilo ya no existe. Si el sistema no deja, se queda como está.
 bool apply_mask(const CriticalThread& t, const cpu_set_t& want, bool refreshing) {
@@ -610,11 +690,13 @@ void pin_current_thread() {
     pthread_getname_np(pthread_self(), t.name, sizeof t.name);
     const bool off = affinity_off();
     std::lock_guard lock(g_critical_m);
-    if (m.usable) apply_mask(t, off ? m.all : m.big, false);
+    if (m.usable) apply_mask(t, desired_mask(m, t, off), false);
     g_critical.push_back(t);
     g_any_critical = m.usable;
     printf("[nnsdk] hilo crítico '%s' (tid %d): %s\n", t.name, t.tid,
-           !m.usable ? "sin máscara" : off ? "sin afinidad (no_affinity)" : "núcleos grandes");
+           !m.usable ? "sin máscara" : off ? "sin afinidad (no_affinity)"
+           : (m.tiered && !NVN_FLAG("no_core_tiers")) ? (CPU_EQUAL(&desired_mask(m, t, false), &m.prime) ? "nivel superior" : "núcleos medios")
+                                                      : "núcleos grandes");
 }
 
 void unpin_current_thread() {  // el hilo termina: su tid se puede reutilizar
@@ -647,7 +729,8 @@ void release_inherited_masks(const CpuMasks& m) {
             continue;
         cpu_set_t now;
         CPU_ZERO(&now);
-        if (sched_getaffinity(tid, sizeof now, &now) == 0 && CPU_EQUAL(&now, &m.big))
+        if (sched_getaffinity(tid, sizeof now, &now) == 0 &&
+            (CPU_EQUAL(&now, &m.big) || (m.tiered && (CPU_EQUAL(&now, &m.prime) || CPU_EQUAL(&now, &m.mid)))))
             sched_setaffinity(tid, sizeof m.all, &m.all);
     }
     closedir(dir);
@@ -661,6 +744,22 @@ void set_pthread_name(pthread_t thread, const char* name) {
     pthread_setname_np(thread, buf);
 }
 
+// Switch priorities run 0 (highest) to 63; the game's main thread is 44. Android can't raise a thread without root, but it
+// can lower one, so the only thing mapped is the bottom: threads the game itself gives a priority below 60 (background
+// streaming and the like) go to nice 10, which keeps them off the fast cores when the frame threads need them. Nothing is
+// ever raised, and a thread that was lowered stays lowered (Android won't let it back up). Off unless thread_priority_map
+// is on, since it hasn't been measured on a phone yet.
+constexpr int kLowPriorityFrom = 60;
+constexpr int kLowPriorityNice = 10;
+
+void map_priority(pid_t tid, int priority, const char* name) {
+    if (priority < kLowPriorityFrom || !NVN_FLAG("thread_priority_map")) return;
+    if (setpriority(PRIO_PROCESS, static_cast<id_t>(tid), kLowPriorityNice) != 0) return;
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1) < 12)
+        printf("[os] thread '%s' (priority %d) set to nice %d\n", name && name[0] ? name : "nn::os", priority, kLowPriorityNice);
+}
+
 void* thread_entry(void* p) {
     auto* t = static_cast<HostThread*>(p);
     t_current = t->type;
@@ -669,8 +768,10 @@ void* thread_entry(void* p) {
     set_pthread_name(pthread_self(), t->name);
     if (critical_name(t->name))
         pin_current_thread();
-    else
+    else {
         release_inherited_affinity();
+        map_priority(t->tid, t->priority, t->name);
+    }
     nnsdk::on_thread_start();
     t->fn(t->arg);
     // Como el SDK al acabar la función del hilo: destructores de los TlsSlot (con el TLS del juego aún vivo),
@@ -1313,6 +1414,7 @@ int ChangeThreadPriority(ThreadType* type, int priority) {
     HostThread& t = g_threads.get(type);
     int old = t.priority;
     t.priority = priority;
+    if (t.tid && !critical_name(t.name)) map_priority(t.tid, priority, t.name);
     return old;
 }
 // Las prioridades no se pasan a Linux (sin root no se puede subir), así que la actual es la base.
@@ -1491,7 +1593,18 @@ void refresh_critical_threads() {
     std::lock_guard lock(g_critical_m);
     const bool flag_changed = off != applied_off;  // entonces no es que se haya perdido
     applied_off = off;
-    std::erase_if(g_critical, [&](const CriticalThread& t) { return !apply_mask(t, off ? m.all : m.big, !flag_changed); });
+    static int64_t last_measure = 0;
+    if (m.tiered && !off && !NVN_FLAG("no_core_tiers")) {
+        update_heavy_thread(last_measure ? static_cast<double>(now - last_measure) / 1e9 : 0);
+        last_measure = now;
+    } else {
+        last_measure = 0;
+    }
+    static bool applied_tiers = false;
+    const bool tiers = m.tiered && !NVN_FLAG("no_core_tiers");
+    const bool changed = flag_changed || tiers != applied_tiers;  // un interruptor en vivo: no es una máscara perdida
+    applied_tiers = tiers;
+    std::erase_if(g_critical, [&](const CriticalThread& t) { return !apply_mask(t, desired_mask(m, t, off), !changed); });
     release_inherited_masks(m);
 }
 

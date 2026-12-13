@@ -223,6 +223,7 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
         File data = editorFolder;
         boolean lanDiagnosticsEnabled = data != null && new Ini(data).on("ldn_mitm") && new Ini(data).on("ldn_diagnostics");
         super.onCreate(state);
+        if (data != null) ShaderPrepDialog.watch(this, data, SettingsMenu.usesChinese(this));  // (the game waits for its shaders: program.cpp)
         if (lanDiagnosticsEnabled) lanDiagnostics = new LanDiagnostics(this, data);
         // Expand into the cutout (Settings → Display): the game's window over the strip beside the camera too
         File cutoutFolder = SettingsMenu.gameFolder(this);

@@ -484,6 +484,9 @@ struct DynamicResolution {
     uint64_t changes = 0;   // para el log de ritmo
     bool written = false;   // se escribió algo distinto de 1,0
     int logged = 0;
+    int settle = 0;          // frames of GPU samples still to see after a load before it may step down for anything short of a heavy overrun
+    uint64_t disturbed = 0;  // the stalls counters' sum at the last frame (see below)
+    int stalled_run = 0;     // frames in a row that were
 };
 DynamicResolution g_dynres;
 
@@ -513,6 +516,7 @@ void dynamic_resolution(int64_t period_ns) {
         d.level = dynres_start();
         d.count = d.next = 0;
         d.since_change = 1000;
+        d.settle = 90;
         return;
     }
     const BaseResolution base = base_resolution();
@@ -532,7 +536,20 @@ void dynamic_resolution(int64_t period_ns) {
     if (d.level >= kLevels) d.level = kLevels - 1;  // (switched back to standard)
     int64_t gpu = 0;
     const bool fresh = nvn::game_gpu_frame(d.serial, gpu);
-    if (fresh && gpu > 0) {
+    // A frame in which pipelines were made, shaders translated or draws held back for them isn't the scene's cost (the GPU
+    // time there includes the stall): it doesn't count, or the first seconds after a load, full of those, made the
+    // resolution step down and then climb back, a visible bounce on the title screen
+    nvn::DropStats& stalls = nvn::g_drop_stats;
+    const uint64_t stall_sum = stalls.pipelines_live.load(std::memory_order_relaxed) +
+                               stalls.pipelines_async.load(std::memory_order_relaxed) +
+                               stalls.draws_skipped.load(std::memory_order_relaxed) +
+                               stalls.translated_live.load(std::memory_order_relaxed);
+    // (not for more than a second of them in a row: a fight that never stops making effects still has to be measured)
+    d.stalled_run = stall_sum != d.disturbed ? d.stalled_run + 1 : 0;
+    const bool stalled = d.stalled_run > 0 && d.stalled_run <= 30;
+    d.disturbed = stall_sum;
+    if (fresh && gpu > 0 && !stalled) {
+        if (d.settle > 0) d.settle--;
         d.samples[d.next] = gpu;
         d.next = (d.next + 1) % 90;
         d.count = std::min(d.count + 1, 90);
@@ -545,7 +562,9 @@ void dynamic_resolution(int64_t period_ns) {
             int over = 0;
             for (int k = 0; k < 8; k++) sum += last(k), over += last(k) > budget;
             const bool cpu_fits = nvn::last_frame_run_ns() < 0.85 * budget;
-            if ((sum / 8 > 0.91 * budget || over >= 2) && cpu_fits) level++;
+            // (just after a load only a heavy overrun counts: the scene hasn't settled)
+            const bool heavy = sum / 8 > 1.25 * budget;
+            if ((sum / 8 > 0.91 * budget || over >= 2) && cpu_fits && (d.settle == 0 || heavy)) level++;
         }
         if (level == d.level && d.count >= 90 && d.since_change >= 90 && level > 0) {
             int64_t worst = 0;
@@ -584,7 +603,11 @@ void log_pace(const nvn::Window& w) {
     const uint64_t gap = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now - last_present).count());
     last_present = now;
     frames++;
-    if (gap > 40'000'000) slow++;
+    if (gap > 40'000'000) {
+        slow++;
+        nvn::g_drop_stats.last_late_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count(),
+                                             std::memory_order_relaxed);
+    }
     worst_ns = std::max(worst_ns, gap);
     const double secs = std::chrono::duration<double>(now - window_start).count();
     if (secs < 10.0) return;
@@ -1015,7 +1038,10 @@ void nvn::present(Window& w, int index) {
         const float fps = cap ? (game_fps > 0.0f ? game_fps : static_cast<float>(cap)) : 0.0f;
         const int64_t period_ns = fps > 0.0f ? static_cast<int64_t>(1e9 / fps) : 16'666'667LL * std::max(w.present_interval, 1);
         g_frame_period_ns.store(period_ns, std::memory_order_relaxed);
-        dynamic_resolution(period_ns);
+        // The budget the resolution works to: the game asks for 60 fps (interval 1) in loads and for a few frames after
+        // them, and against 16.7 ms the title screen's GPU time stepped the resolution down for nothing. Only the menu's
+        // own limit above 30 makes it the target.
+        dynamic_resolution(cap > 30 ? period_ns : std::max<int64_t>(period_ns, 33'333'333));
         game_tweaks();
         if (period_ns != logged_period) {
             NVN_LOG("ritmo de presentación: %.1f ms por frame (%.0f fps)%s\n", period_ns / 1e6, 1e9 / period_ns,

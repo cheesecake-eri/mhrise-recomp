@@ -714,6 +714,11 @@ final class SettingsMenu {
                 tr("The three threads that build each frame go on the fast cores (if the phone has at least three). Off: "
                         + "Android places them.", "设备至少有三个高性能核心时，将三个主要帧处理线程绑定至大核。关闭后由 Android 调度。"),
                 "no_affinity", true);
+        flag(tr("Background threads at low priority", "后台线程低优先级"),
+                tr("The game's own low-priority threads (the ones it ranks below its main work) are moved to a lower "
+                        + "Android priority, so the fast cores stay free for the frame. Meant to help heat and pacing; "
+                        + "not measured on a phone yet. Applies to threads started after it's on.", "将游戏自身标为低优先级的线程降到较低的 Android 优先级，让大核留给帧处理。目的是降低发热并稳定帧间隔，尚未在真机上测量。对开启后新建的线程生效。"),
+                "thread_priority_map", false);
         header(tr("Memory and shaders", "内存与着色器"));
         flag(tr("Low memory", "低内存模式"),
                 tr("Smaller caches, as on a phone with less than 5 GB (it's already like that there). Takes effect on the "
@@ -777,16 +782,17 @@ final class SettingsMenu {
         exclusive(tr("Shader preparation", "着色器预编译"),
                 tr("Translates the packs' shaders ahead, so they're ready when the game first asks: every compute shader "
                         + "from 8 KB (the ones that stop a hunt), then the graphics shaders you've seen. Translations only: no "
-                        + "GPU memory, and the cache keeps only an index in RAM. Background: one thread on the slow cores, from "
-                        + "a minute after the start, only with 1.5 GB free. Fast: from the title screen, 2-4 threads, while "
-                        + "there's 1 GB free (it pauses below that). Complete: Fast, and every shader of the packs, so no draw is left out "
-                        + "waiting for a shader in the middle of a hunt; the log shows how far it is (shader warm-up: n/total). "
+                        + "GPU memory, and the cache keeps only an index in RAM. Complete (the default): from the title screen, "
+                        + "2-4 threads, every shader of the packs, so no draw is left out waiting for a shader in the middle of a hunt; "
+                        + "it stops by itself when they're all done, and the log shows how far it is (shader warm-up: n/total). Fast: "
+                        + "the same without the game's whole pack. Background: one thread on the slow cores, from a minute after the "
+                        + "start, only with 1.5 GB free. Both pause below 1 GB free. "
                         + "Off pauses it. From the next start (Off: at once).",
-                        "预先翻译包内着色器，游戏首次需要时即可直接使用：先是 8 KB 以上的计算着色器（狩猎中会卡顿的那些），再是你已遇到的图形着色器。仅翻译：不占 GPU 显存，缓存在内存中只保留索引。"
-                                + "后台：启动约一分钟后，用一个小核线程，仅在可用内存 1.5 GB 以上时进行。快速：从标题画面开始，2-4 个线程，可用内存 1 GB 以上时进行（低于则暂停）。完整：快速，并翻译包内全部着色器，狩猎中不再因等待着色器而漏画；日志显示进度（shader warm-up: n/total）。关闭即暂停。下次启动生效（关闭立即生效）。"),
-                new String[] {tr("Background", "后台"), tr("Fast (before playing)", "快速（游玩前）"),
-                        tr("Complete (every shader)", "完整（全部着色器）"), tr("Off", "关闭")},
-                new String[] {null, "shader_warmup_fast", "shader_warmup_all", "no_shader_warmup"});
+                        "预先翻译包内着色器，游戏首次需要时即可直接使用。仅翻译：不占 GPU 显存，缓存在内存中只保留索引。"
+                                + "完整（默认）：从标题画面开始，2-4 个线程，翻译包内全部着色器，狩猎中不再因等待着色器而漏画；全部完成后自动停止，日志显示进度（shader warm-up: n/total）。快速：同上，但不含游戏完整着色器包。后台：启动约一分钟后，用一个小核线程，仅在可用内存 1.5 GB 以上时进行。完整与快速在可用内存低于 1 GB 时暂停。关闭即暂停。下次启动生效（关闭立即生效）。"),
+                new String[] {tr("Complete (every shader)", "完整（全部着色器）"), tr("Fast (before playing)", "快速（游玩前）"),
+                        tr("Background", "后台"), tr("Off", "关闭")},
+                new String[] {null, "shader_warmup_fast", "shader_warmup_background", "no_shader_warmup"});
         action(tr("Import shaders (.pack or .zip)", "导入着色器（.pack 或 .zip）"),
                 tr("A rise_shaders.pack (or a zip with it) is merged into the one here. A zip exported from this menu also "
                         + "brings its caches (translated shaders and pipeline lists), which replace these. From the next start.",
@@ -2617,7 +2623,7 @@ final class SettingsMenu {
         "no_shuffle_qualcomm", "no_spirv_opt_brx", "no_tess", "tess_accurate", "tess_fast", "no_area", "no_deferred_clear", "no_store_ops", "no_ubwc", "no_warmup", "perf_stats", "resolution_240", "resolution_360",
         "resolution_432", "resolution_480", "resolution_576", "resolution_648", "resolution_720", "shadow_cache",
         "shadow_half", "shadow_quarter", "short_subgroups", "single_thread_pipelines", "small_object_culling",
-        "texture_bias_1", "texture_bias_2", "tv_mode", "ultrawide", "verbose_log", "wide_view",
+        "texture_bias_1", "texture_bias_2", "thread_priority_map", "tv_mode", "ultrawide", "verbose_log", "wide_view",
     };
 
     // A number from mhr.ini within lo..hi (def when it isn't there or isn't a number)
