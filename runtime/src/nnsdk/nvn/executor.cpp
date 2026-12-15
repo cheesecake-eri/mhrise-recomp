@@ -791,7 +791,11 @@ public:
         uint64_t lookups = 0, hashes = 0, hash_bytes = 0, hash_ns = 0, watched = 0;
     };
     Prof* prof = nullptr;
-    bool spread = true;  // (the executor's check_spread_)
+    // Stable entries checked at one submit in 4 (<data>/spread_checks, read at start; off by default): the game rewrites
+    // its interface's vertex and index rings in place at the same address and size, and an entry stable for 30 checks
+    // then drew up to three submits of old vertices (the minimap's icon sheet flashed over the screen for two frames,
+    // Adreno 725, 2026-12-16). Vertex data is checked at every submit again.
+    bool spread = false;
 
     // Devuelve la entrada vigente para [address, address+size), o nullptr si el rango es dinámico o
     // no cabe. index_type >= 0: índices (los de 8 bits se amplían a 16) y se guarda el índice máximo.
@@ -1323,7 +1327,7 @@ private:
     // cambió. true si alguna cambió de verdad.
     bool collect_texture_writes(Texture& t);
     bool watch_textures_ = true;  // interruptor no_texture_watch (read_flags): las de antes, por la huella muestreada
-    bool check_spread_ = true;    // interruptor check_every_frame (read_flags): texturas y vértices estables, 1 de cada 4
+    bool check_spread_ = false;   // interruptor spread_checks (read_flags): texturas y vértices estables, 1 de cada 4
     bool force_levels_ = true;    // interruptor no_force_levels (read_flags): WriteTexels vuelve a pasar por la huella
     uint64_t prof_forced_levels_ = 0, prof_forced_unseen_ = 0, prof_watched_textures_ = 0;  // perfil (ver upload)
     uint64_t prof_full_hash_bytes_ = 0;  // perfil: bytes por los que pasó full_hash (~0,2 ms por MB en la Flip)
@@ -3859,7 +3863,9 @@ void Executor::read_flags() {
     read_after_ = NVN_FLAG("read_after_dispatch");  // DEPURACIÓN
     if (!vigilar_nan_ && !provenance_.empty()) provenance_.clear();
     watch_textures_ = !NVN_FLAG("no_texture_watch");
-    check_spread_ = !NVN_FLAG("check_every_frame");
+    // Off by default since 2026-12-16 (see BufferCache::spread): the interface's icon sheet flashed over the screen.
+    // <data>/spread_checks (read at start): on, textures and vertex data both.
+    check_spread_ = NVN_FLAG("spread_checks");
     buffer_cache_.spread = check_spread_;
     force_levels_ = !NVN_FLAG("no_force_levels");
     bindless_ = !NVN_FLAG("no_bindless");
@@ -5406,7 +5412,7 @@ bool Executor::cpu_texture_changed(Texture& t) {
     // A texture whose print hasn't changed in its last 30 checks (nearly all of them: streamed in once and then left) is
     // checked every 4th frame, a quarter of them each frame (by its serial), not every frame: ~470 prints a frame in a
     // town were 2 ms of the executor's frame. A late change shows up to 3 frames late (a mip streamed in, a glyph);
-    // any change seen puts it back to every frame. <data>/check_every_frame (live): every frame, as before.
+    // any change seen puts it back to every frame. Only with <data>/spread_checks (off by default: see BufferCache::spread).
     if (check_spread_ && t.unchanged_checks >= 30 && ((frame_ + t.serial) & 3) != 0) {
         t.checked_frame = frame_;
         return false;
