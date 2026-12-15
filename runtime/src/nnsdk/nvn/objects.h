@@ -100,6 +100,7 @@ struct Texture {
     bool uploaded = false;
     uint64_t content_hash = 0;   // de su memoria al subirla: si cambia, el juego la ha reescrito
     uint64_t checked_frame = ~uint64_t{0};
+    uint8_t unchanged_checks = 0;  // ejecutor: revisiones seguidas de su huella sin cambios (cpu_texture_changed)
     float clear_color[4] = {};  // último ClearColor (para presentar antes de tener render real)
     bool cleared = false;
     // Ejecutor: la última vista muestreada (válida si view_memo_serial == serial).

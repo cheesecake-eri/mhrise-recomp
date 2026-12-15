@@ -66,8 +66,7 @@ void configure(Module& main, int width, int height) {
         printf("[display] rendering at the chosen shape is off: the game stays 16:9, the picture is stretched\n");
         return;
     }
-    // Display → HUD shape → Stretched: the game stays 16:9 and its picture and HUD are stretched together
-    if (nnsdk::ini::on("hud_stretch")) return;
+    // (hud_stretch no longer keeps the game at 16:9: the 3D is always drawn at the chosen shape; the HUD is the game's)
     const double shape = chosen_shape(width, height);
     if (shape <= 0 || std::fabs(shape / (16.0 / 9.0) - 1.0) < 0.005) return;
     const auto handheld = fit(shape, 1280, 720), docked = fit(shape, 1920, 1080);

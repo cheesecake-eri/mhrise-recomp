@@ -791,6 +791,7 @@ public:
         uint64_t lookups = 0, hashes = 0, hash_bytes = 0, hash_ns = 0, watched = 0;
     };
     Prof* prof = nullptr;
+    bool spread = true;  // (the executor's check_spread_)
 
     // Devuelve la entrada vigente para [address, address+size), o nullptr si el rango es dinámico o
     // no cabe. index_type >= 0: índices (los de 8 bits se amplían a 16) y se guarda el índice máximo.
@@ -800,6 +801,12 @@ public:
         Entry& e = entry(address, (uint64_t{static_cast<uint32_t>(index_type + 1)} << 56) | size);
         if (e.dynamic) return nullptr;
         if (e.buffer && e.checked == submit) return &e;
+        // Unchanged in its last 30 checks: checked at one submission in 4, spread by its address (as textures are:
+        // cpu_texture_changed); ~600 prints a frame of vertex data were 1 ms. A change seen sets it back to every one.
+        if (spread && e.buffer && !e.watched && e.stable >= 30 && ((submit + (address >> 8)) & 3) != 0) {
+            e.checked = submit;
+            return &e;
+        }
         if (e.buffer && e.watched && watch) {  // vigilada: sin páginas escritas desde la última revisión, sigue igual
             watch_runs_.clear();
             nnsdk::watch::collect(address, size, e.watch_keys, &watch_runs_);
@@ -1316,6 +1323,7 @@ private:
     // cambió. true si alguna cambió de verdad.
     bool collect_texture_writes(Texture& t);
     bool watch_textures_ = true;  // interruptor no_texture_watch (read_flags): las de antes, por la huella muestreada
+    bool check_spread_ = true;    // interruptor check_every_frame (read_flags): texturas y vértices estables, 1 de cada 4
     bool force_levels_ = true;    // interruptor no_force_levels (read_flags): WriteTexels vuelve a pasar por la huella
     uint64_t prof_forced_levels_ = 0, prof_forced_unseen_ = 0, prof_watched_textures_ = 0;  // perfil (ver upload)
     uint64_t prof_full_hash_bytes_ = 0;  // perfil: bytes por los que pasó full_hash (~0,2 ms por MB en la Flip)
@@ -2574,8 +2582,12 @@ private:
     int hud_run_piece_ = -1;
     float hud_squeeze_ = 1.0f;     // Wide screen: the interface narrowed by this, as the picture is stretched by it
     bool hud_ui_wide_ = false;     // The game draws its interface into a target of the picture's shape (the window patch)
+    float hud_ui_aspect_ = 16.0f / 9.0f;  // ... that target's shape
+    bool hud_stretch_on_ = false;  // Display → HUD shape → Stretched (<data>/hud_stretch, live: end_hud_frame)
+    float hud_widen_ = 1.0f;       // Stretched over a wide picture the game draws itself: each element widened by this
     float hud_run_squeeze_x_ = 0;  // (the point the run it is in narrows toward, once its first piece set it)
     bool hud_run_sided_ = false;
+    bool hud_run_squeeze_set_ = false;  // (Stretched's anchor for the run, set once from its first element)
     float hud_canvas_width_ = 1920.0f;  // (the interface's canvas, for the editor: wider when the game lays it out wide)
     struct HudRestore {
         float* matrix = nullptr;
@@ -3841,6 +3853,8 @@ void Executor::read_flags() {
     read_after_ = NVN_FLAG("read_after_dispatch");  // DEPURACIÓN
     if (!vigilar_nan_ && !provenance_.empty()) provenance_.clear();
     watch_textures_ = !NVN_FLAG("no_texture_watch");
+    check_spread_ = !NVN_FLAG("check_every_frame");
+    buffer_cache_.spread = check_spread_;
     force_levels_ = !NVN_FLAG("no_force_levels");
     bindless_ = !NVN_FLAG("no_bindless");
     fixed_samplers_ = !NVN_FLAG("no_fixed_sampler");
@@ -5354,13 +5368,23 @@ bool Executor::cpu_texture_changed(Texture& t) {
     // se ve como mucho un frame más tarde; WriteTexels y CopyBufferToTexture no pasan por aquí (apply_texel_writes) y las
     // vigiladas tampoco.
     if (t.checked_frame + 1 == frame_ && t.content_hash && NVN_FLAG("print_every_2")) return false;
+    // A texture whose print hasn't changed in its last 30 checks (nearly all of them: streamed in once and then left) is
+    // checked every 4th frame, a quarter of them each frame (by its serial), not every frame: ~470 prints a frame in a
+    // town were 2 ms of the executor's frame. A late change shows up to 3 frames late (a mip streamed in, a glyph);
+    // any change seen puts it back to every frame. <data>/check_every_frame (live): every frame, as before.
+    if (check_spread_ && t.unchanged_checks >= 30 && ((frame_ + t.serial) & 3) != 0) {
+        t.checked_frame = frame_;
+        return false;
+    }
     t.checked_frame = frame_;
-    if (!prof_timing_) return content_hash(t) != t.content_hash;
-    const auto t0 = std::chrono::steady_clock::now();
+    const auto t0 = prof_timing_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const bool changed = content_hash(t) != t.content_hash;
-    fine_.tex_hashes++;
-    fine_.tex_hash_bytes += t.layout.total_size();
-    fine_.tex_hash_ns += ns_since(t0);
+    t.unchanged_checks = changed ? 0 : static_cast<uint8_t>(std::min(255, t.unchanged_checks + 1));
+    if (prof_timing_) {
+        fine_.tex_hashes++;
+        fine_.tex_hash_bytes += t.layout.total_size();
+        fine_.tex_hash_ns += ns_since(t0);
+    }
     return changed;
 }
 
@@ -8263,7 +8287,7 @@ void Executor::load_hud_layout(const nnsdk::ini::Values& values) {
 // element is in, and, if the player moved that piece, its world matrix moved for this draw only
 void Executor::move_hud_element(const cmd::Draw& d) {
     hud_restore_.matrix = nullptr;
-    if (!hud_layout_on_ && !hud_editing_ && hud_squeeze_ == 1.0f) return;
+    if (!hud_layout_on_ && !hud_editing_ && hud_squeeze_ == 1.0f && !hud_stretch_on_) return;
     const ProgramStage* vs = st_.stages[static_cast<int>(Stage::Vertex)];
     if (hud_editing_ && hud_empty_frames_ < 120 && vs && vs->print != hud::kUiVertexPrint && !st_.rt.depth && st_.rt.count >= 1 &&
         st_.rt.colors[0] && (st_.rt.colors[0]->desc.height == 720 || st_.rt.colors[0]->desc.height == 1080) &&
@@ -8287,7 +8311,8 @@ void Executor::move_hud_element(const cmd::Draw& d) {
     // back, its place kept to its side of the screen): nothing to narrow
     // (learnt from the first frames with a wider picture, which are squeezed until then; the window patch is set at start)
     hud_ui_wide_ = ui_w * 9 > ui_h * 16 + ui_h / 4;
-    if (!hud_layout_on_ && !hud_editing_ && hud_ui_wide_) return;
+    hud_ui_aspect_ = static_cast<float>(ui_w) / static_cast<float>(ui_h);
+    if (!hud_layout_on_ && !hud_editing_ && hud_ui_wide_ && hud_widen_ == 1.0f) return;
     const BufferRange& u = st_.bindings[static_cast<int>(Stage::Vertex)].uniforms[0];
     if (!u.address || u.size < (hud::kMatrixFloat + hud::kMatrixFloats + 1) * sizeof(float)) return;
     float* m = reinterpret_cast<float*>(u.address) + hud::kMatrixFloat;
@@ -8319,16 +8344,28 @@ void Executor::move_hud_element(const cmd::Draw& d) {
     } else {
         hud_run_ = element.box;
         hud_run_sided_ = false;
+        hud_run_squeeze_set_ = false;
     }
     if (!hud_run_sided_ && !backdrop) {  // (the side comes from the run's first piece that isn't a backdrop)
         hud_run_squeeze_x_ = hud::squeeze_anchor(m[16] /* (the draw's kind: 30 is text) */, element.place);
         hud_run_sided_ = true;
+        hud_run_squeeze_set_ = false;  // (for Stretched: its own anchor, below)
     }
     hud_run_piece_ = piece;
     const bool moves = piece >= 0 && hud_layout_on_ && (hud_pieces_[piece].on_screen || hud_pieces_[piece].seen);
-    const float squeeze = hud_squeeze_;
+    float squeeze = hud_squeeze_;
     const float across = reinterpret_cast<const float*>(u.address)[16];  // (the interface's projection: 2 / its width)
     if (across > 0.0f) hud_canvas_width_ = 2.0f / across;
+    // HUD shape → Stretched over a wide picture the game draws itself: the game's interface is pinned to the edges at
+    // its own size; stretched, as a 16:9 interface stretched to the screen would be, each element is widened by the
+    // shape over 16:9 about the edge it's pinned to (left or right third of the screen), or about the middle, and a
+    // name over a character about its own place. (squeeze below 1 widens.)
+    if (hud_widen_ != 1.0f && !hud_run_squeeze_set_) {
+        const float x = element.place.x, w = hud_canvas_width_;
+        hud_run_squeeze_x_ = m[16] == hud::kTextKind ? x : x < w / 3 ? 0.0f : x > w * 2 / 3 ? w : w / 2;
+    }
+    hud_run_squeeze_set_ = true;
+    if (hud_widen_ != 1.0f) squeeze = 1.0f / hud_widen_;
     const bool squeezing = squeeze != 1.0f && !full_screen;
     if (!moves && !squeezing) return;
     memcpy(hud_restore_.saved, m, sizeof hud_restore_.saved);
@@ -8360,10 +8397,13 @@ void Executor::end_hud_frame() {
     // <data>/no_native_aspect (Display → Render at the chosen shape off; read once, as the loader does): the HUD is
     // stretched with the picture too, with nothing of the aspect ratio changed in the game
     static const bool native_aspect = !NVN_FLAG("no_native_aspect");
-    hud_squeeze_ = native_aspect && !hud_ui_wide_ && std::fabs(shape - 1.0f) > 0.01f && !NVN_FLAG("hud_stretch") ? shape : 1.0f;
+    hud_stretch_on_ = NVN_FLAG("hud_stretch");
+    hud_squeeze_ = native_aspect && !hud_ui_wide_ && std::fabs(shape - 1.0f) > 0.01f && !hud_stretch_on_ ? shape : 1.0f;
+    hud_widen_ = hud_stretch_on_ && hud_ui_wide_ ? hud_ui_aspect_ / (16.0f / 9.0f) : 1.0f;
     hud_run_ = hud::Box();
     hud_run_piece_ = -1;
     hud_run_sided_ = false;
+    hud_run_squeeze_set_ = false;
     if (hud_editing_ && hud_drawn_.empty() && hud_empty_frames_ < 120 && ++hud_empty_frames_ == 120) {
         // Some players see the editor with no frames at all: say what the interface was drawn with instead
         std::vector<std::pair<uint32_t, uint64_t>> top;
