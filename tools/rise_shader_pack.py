@@ -40,6 +40,19 @@ def print_of(control, code):
     return h
 
 
+def variant_of(p, control, code):
+    """One per shader as the translation sees it: the print carried on over the constants and the control section
+    (program.cpp's pack_variant). One print is many shaders: RE Engine bakes a material's values into the constants."""
+    begin, end = struct.unpack_from("<II", control, 0x700)
+    h = p
+    if end > begin and begin < len(code):
+        for b in code[begin:min(end, len(code))]:
+            h = ((h ^ b) * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
+    for b in control:
+        h = ((h ^ b) * 0x100000001b3) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
 def programs(data):
     """(stage, control, code) of each program in an SDF: wherever a control section sits after its two sizes (they
     mostly follow each other, with some other data between a few of them)."""
@@ -73,7 +86,8 @@ def main():
         for e in scan.read_pak(path)[0]:
             files[e.hash] = e
     handles, start = {}, time.time()
-    seen = {}  # print -> (stage, control, code)
+    seen = {}  # variant -> (print, stage, control, code)
+    prints = {}  # print -> stage
     per_stage = collections.Counter()
     sdf_files = left_over = 0
     for n, e in enumerate(files.values(), 1):
@@ -89,8 +103,9 @@ def main():
         for stage, control, code in programs(data):
             per_stage[stage] += 1
             p = print_of(control, code)
-            if p and p not in seen:
-                seen[p] = (stage, control, code)
+            if p:
+                prints.setdefault(p, stage)
+                seen.setdefault(variant_of(p, control, code), (p, stage, control, code))
             found += 1
         if data.count(scan.CONTROL_MAGIC) > found:
             left_over += 1
@@ -99,27 +114,28 @@ def main():
     for h in handles.values():
         h.close()
 
-    say(f"{sdf_files} SDF files, {sum(per_stage.values())} programs, {len(seen)} different shaders")
+    say(f"{sdf_files} SDF files, {sum(per_stage.values())} programs, {len(seen)} different shaders "
+        f"({len(prints)} different codes)")
     if left_over:
         say(f"{left_over} SDF files with control sections not after their sizes (another layout inside)")
-    unique = collections.Counter(s for s, _, _ in seen.values())
+    unique = collections.Counter(s for _, s, _, _ in seen.values())
     for stage in sorted(per_stage):
-        size = sum(len(c) for s, _, c in seen.values() if s == stage)
+        size = sum(len(c) for _, s, _, c in seen.values() if s == stage)
         say(f"  {STAGES.get(stage, stage):<12} {per_stage[stage]:7} programs, {unique[stage]:6} different, "
             f"{size / 2**20:7.1f} MB of code")
-    computes = sorted(((len(c), p) for p, (s, _, c) in seen.items() if s == 5), reverse=True)
+    computes = sorted({(len(c), p) for p, s, _, c in seen.values() if s == 5}, reverse=True)
     say("The biggest compute shaders (print, code bytes):")
     for size, p in computes[:20]:
         say(f"  {p:016x} {size}")
     for text in args.find:
         p = int(text, 16)
-        say(f"{p:016x}: {STAGES.get(seen[p][0], seen[p][0]) + ' shader' if p in seen else 'not found'}")
+        say(f"{p:016x}: {STAGES.get(prints[p], prints[p]) + ' shader' if p in prints else 'not found'}")
 
-    wanted = [(p, v) for p, v in seen.items() if args.all or v[0] == 5]
+    wanted = [v for v in seen.values() if args.all or v[1] == 5]
     pack = os.path.join(args.out, "rise_shaders.pack")
     with open(pack, "wb") as f:
         f.write(PACK_MAGIC + struct.pack("<II", PACK_VERSION, len(wanted)))
-        for p, (stage, control, code) in wanted:
+        for p, stage, control, code in wanted:
             f.write(struct.pack("<QII", p, stage, len(code)) + control + code)
     say(f"{pack}: {len(wanted)} shaders, {os.path.getsize(pack) / 2**20:.1f} MB")
     with open(os.path.join(args.out, "rise_shader_pack.txt"), "w") as f:

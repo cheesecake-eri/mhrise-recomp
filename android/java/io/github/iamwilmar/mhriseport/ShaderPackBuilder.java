@@ -27,8 +27,10 @@ import me.zhanghai.android.libarchive.Archive;
 // (Sunbreak's shaders are in its own), stored by name hash and compressed (deflate or zstd). The shaders are found by
 // content: a file that starts with "SDF\0" holds NVN programs nearly back to back, each its control section size
 // (0x880), its code size, the control section (magic 0x98761234; the stage at +0x714, where its constants start at
-// +0x700) and the code. A shader's print is FNV-1a over its code up to its constants, as the runtime prints it; each one
-// is kept once. They go to <data>/rise_shaders_game.pack, a file of its own: the runtime appends what the game uses to
+// +0x700) and the code. A shader's print is FNV-1a over its code up to its constants, as the runtime prints it. Each
+// variant is kept once (variant(): the print carried on over the constants and the control section, as program.cpp's
+// pack_variant): RE Engine bakes a material's values into the constants, so one print is many shaders, each its own
+// translation. Keeping one per print (~19,000 of the game's ~63,000) left the rest to be translated mid-hunt. They go to <data>/rise_shaders_game.pack, a file of its own: the runtime appends what the game uses to
 // rise_shaders.pack while it runs, so two writers never share a file. The warm-up reads rise_shaders.pack first (what
 // this player has seen), then this one (program.cpp, warmup_loop).
 //
@@ -38,7 +40,9 @@ import me.zhanghai.android.libarchive.Archive;
 final class ShaderPackBuilder {
     private ShaderPackBuilder() {}
 
-    static final String MARKER = "shader_pack_built.txt";  // what the last build did (and that it ran: once by itself)
+    // What the last build did (and that it ran: once by itself). _2: the packs by variant, so the start screen makes the
+    // game's pack again once, over the one by print
+    static final String MARKER = "shader_pack_built_2.txt";
     private static final int CONTROL = 0x880, CONTROL_MAGIC = 0x98761234, PAK_MAGIC = 0x414B504B /* KPKA */,
             MAX_FILE = 96 << 20, FIRST = 64 << 10;
 
@@ -127,9 +131,9 @@ final class ShaderPackBuilder {
         todo.sort((a, b) -> a.pak != b.pak ? a.pak.getPath().compareTo(b.pak.getPath()) : Long.compare(a.offset, b.offset));
         File pack = new File(data, ShaderPack.GAME + ".build");
         File temp = new File(data, ShaderPack.GAME + ".part");
-        Set<Long> seen = new HashSet<>();
+        Set<Long> seen = new HashSet<>(), prints = new HashSet<>();
         int count = 0, sdf = 0, programs = 0, computes = 0, unreadable = 0;
-        int[] byStage = new int[6];  // vertex, hull, domain, geometry, pixel, compute
+        int[] byStage = new int[6];  // the control section's stage (+0x714): 0 vertex, 1 pixel, 2-3 tessellation, 4 geometry, 5 compute
         Set<Long> controls = new HashSet<>();  // distinct control sections: how Peanuts counts (it keys on the control's hash)
         Inflater inflater = new Inflater(true);
         ByteBuffer packed = null;
@@ -187,7 +191,9 @@ final class ShaderPackBuilder {
                     long h = 0xcbf29ce484222325L;
                     int code = at + CONTROL;
                     for (int k = 0; k < begin; k++) h = (h ^ (whole[code + k] & 0xFF)) * 0x100000001b3L;
-                    if (h == 0 || !seen.add(h)) continue;
+                    if (h == 0) continue;
+                    prints.add(h);
+                    if (!seen.add(variant(h, whole, at, code, (int) codeSize))) continue;
                     ByteBuffer entry = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN);
                     entry.putLong(h).putInt(stage).putInt((int) codeSize);
                     out.write(entry.array());
@@ -214,14 +220,28 @@ final class ShaderPackBuilder {
         }
         Files.move(pack.toPath(), new File(data, ShaderPack.GAME).toPath(), StandardCopyOption.REPLACE_EXISTING);
         ShaderPack.cacheFile(data, ShaderPack.DONE).delete();  // (the warm-up looks at the packs again)
-        // (To check it found them all: the game's own count is about 2,685 SDF files, and 30,233 vertex, 21,475 pixel and
-        // 11,271 compute shaders by control and code; two with the same code and different constants are one here)
-        String said = String.format(Locale.ROOT, "%d shaders (%d vertex, %d pixel, %d compute, %d geometry, %d hull, %d domain) "
-                        + "from %d SDF files in %d paks (%d programs read, %d distinct control sections), %.0f s", count, byStage[0],
-                byStage[4], byStage[5], byStage[3], byStage[1], byStage[2], sdf, paks.size(), programs, controls.size(), (System.currentTimeMillis() - start) / 1000.0)
+        // (To check it found them all: the game's own count is about 2,685 SDF files, and ~63,000 shaders by control and
+        // code: 30,233 vertex, 21,475 pixel and 11,271 compute)
+        String said = String.format(Locale.ROOT, "%d shaders (%d vertex, %d pixel, %d compute, %d geometry, %d tessellation) "
+                        + "of %d different codes, from %d SDF files in %d paks (%d programs read, %d distinct control sections), %.0f s",
+                count, byStage[0], byStage[1], byStage[5], byStage[4], byStage[2] + byStage[3], prints.size(), sdf, paks.size(),
+                programs, controls.size(), (System.currentTimeMillis() - start) / 1000.0)
                 + (unreadable > 0 ? ", " + unreadable + " files that couldn't be read" : "");
         writeMarker(data, said);
         return said;
+    }
+
+    // A shader's variant (program.cpp's pack_variant): FNV-1a from its print over its constants (code[begin, end), the
+    // control section's +0x700 and +0x704) and then the control section. `control`: where it starts in `b`, its code right
+    // after it, `codeSize` long.
+    static long variant(long print, byte[] b, int control, int codeStart, int codeSize) {
+        ByteBuffer c = ByteBuffer.wrap(b).order(ByteOrder.LITTLE_ENDIAN);
+        long begin = c.getInt(control + 0x700) & 0xFFFFFFFFL, end = c.getInt(control + 0x704) & 0xFFFFFFFFL;
+        long h = print;
+        if (end > begin && begin < codeSize)
+            for (long k = begin, stop = Math.min(end, codeSize); k < stop; k++) h = (h ^ (b[codeStart + (int) k] & 0xFF)) * 0x100000001b3L;
+        for (int k = 0; k < CONTROL; k++) h = (h ^ (b[control + k] & 0xFF)) * 0x100000001b3L;
+        return h;
     }
 
     private static void writeMarker(File data, String text) {

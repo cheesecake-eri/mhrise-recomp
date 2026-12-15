@@ -1026,7 +1026,7 @@ void prefetch(uint64_t code, const void* control) {
 // each of two skinning computes of 62 KB) and their pipelines, 3.9 s in all; and a graphics shader not translated yet
 // shows a few frames late (it's translated in the background) or, without that, stops the frame. Two packs, both in the
 // "RSPK" format (version 1, the count, then per shader its print (8 bytes), stage (4: 5 is compute), code size (4), the
-// 0x880-byte control section and the code):
+// 0x880-byte control section and the code), one entry per variant (pack_variant, below), not per print:
 //  - <data>/rise_shaders.pack: every shader the game uses goes in it the first time this runtime sees it (record_shader,
 //    from GOD EATER 3's port), so a new build (whose translator starts spirv.bin over) or another phone given it
 //    (Settings → Memory and shaders → Export) doesn't stutter on them again. A pack made by tools/rise_shader_pack.py or
@@ -1062,7 +1062,44 @@ struct PackShader {
     uint64_t print, offset;  // offset: its control section in the pack
     uint32_t stage, size;
     uint32_t file = 0;  // 0 rise_shaders.pack, 1 rise_shaders_game.pack
+    // What spirv_warm.done records: this entry of this pack. Not the print: one print is many shaders (below).
+    uint64_t entry() const { return offset | static_cast<uint64_t>(file) << 62; }
 };
+
+// One shader of the pack, as the translation sees it. The print is the code up to its constants (+0x700 in the control
+// section); the translation key (translation_key) also takes the constants, and RE Engine bakes a material's values
+// into them: one print, many shaders (the game's files: ~19,000 prints, ~63,000 shaders by control and code). The packs
+// kept one per print, so the rest were translated in the middle of a hunt. So a pack keeps one per variant: FNV-1a
+// carried on from the print over the constants (code[begin, end)) and then the control section. The same in
+// ShaderPackBuilder.java, ShaderPack.java and tools/rise_shader_pack.py.
+uint64_t pack_variant(uint64_t print, const uint8_t* control, const uint8_t* code, size_t code_size) {
+    uint32_t begin = 0, end = 0;
+    memcpy(&begin, control + 0x700, 4);
+    memcpy(&end, control + 0x704, 4);
+    uint64_t h = print;
+    if (end > begin && begin < code_size)
+        for (size_t k = begin; k < std::min<size_t>(end, code_size); k++) h = (h ^ code[k]) * 0x100000001b3ull;
+    for (uint32_t k = 0; k < kPackControl; k++) h = (h ^ control[k]) * 0x100000001b3ull;
+    return h;
+}
+
+// The variant of a pack's entry, from the file (its control section and constants)
+bool read_variant(FILE* pack, const PackShader& s, uint64_t& out) {
+    uint8_t control[kPackControl];
+    if (fseeko(pack, static_cast<off_t>(s.offset), SEEK_SET) != 0 || fread(control, kPackControl, 1, pack) != 1) return false;
+    uint32_t begin = 0, end = 0;
+    memcpy(&begin, control + 0x700, 4);
+    memcpy(&end, control + 0x704, 4);
+    std::vector<uint8_t> code;
+    if (end > begin && begin < s.size) {
+        code.resize(std::min<size_t>(end, s.size));
+        if (fseeko(pack, static_cast<off_t>(s.offset + kPackControl + begin), SEEK_SET) != 0 ||
+            fread(code.data() + begin, code.size() - begin, 1, pack) != 1)
+            return false;
+    }
+    out = pack_variant(s.print, control, code.data(), code.size());
+    return true;
+}
 
 // The pack's shaders (false if it isn't one this runtime reads)
 bool read_pack(FILE* pack, std::vector<PackShader>& out) {
@@ -1087,9 +1124,9 @@ bool read_pack(FILE* pack, std::vector<PackShader>& out) {
 std::mutex g_pack_mutex;
 std::mutex g_pack_file_mutex;  // the file: the writer and the warm-up's read
 std::condition_variable g_pack_cv;
-std::unordered_set<uint64_t> g_pack_prints;    // what's in the pack, or on its way there
+std::unordered_set<uint64_t> g_pack_variants;  // what this session queued (pack_variant); the writer checks the file
 std::deque<std::vector<uint8_t>> g_pack_queue;  // entries to append (pack_writer)
-bool g_pack_read = false, g_pack_writer = false;
+bool g_pack_writer = false;
 
 // Appends the queued entries, off the submitting thread. The pack's count is read each time: if the settings replaced
 // the file meanwhile (an import), its own count is the one that goes up.
@@ -1097,12 +1134,36 @@ void pack_writer() {
     pthread_setname_np(pthread_self(), "ShaderPack");
     nvn::pin_background_thread();
     const std::string path = data_dir() + kPackName;
+    // What the file has already, by variant (read here, off the game's threads: the controls and constants of every entry)
+    std::unordered_set<uint64_t> in_file;
+    {
+        std::lock_guard file_lock(g_pack_file_mutex);
+        if (FILE* f = fopen(path.c_str(), "rb")) {
+            std::vector<PackShader> in;
+            if (read_pack(f, in))
+                for (const PackShader& p : in) {
+                    uint64_t v;
+                    if (read_variant(f, p, v)) in_file.insert(v);
+                }
+            fclose(f);
+        }
+    }
     std::unique_lock lock(g_pack_mutex);
     for (;;) {
         g_pack_cv.wait(lock, [] { return !g_pack_queue.empty(); });
         std::vector<uint8_t> entry = std::move(g_pack_queue.front());
         g_pack_queue.pop_front();
         lock.unlock();  // (the submitting thread doesn't wait for the storage)
+        {
+            uint64_t print;
+            memcpy(&print, entry.data(), 8);
+            const uint64_t variant = pack_variant(print, entry.data() + 16, entry.data() + 16 + kPackControl,
+                                                  entry.size() - 16 - kPackControl);
+            if (!in_file.insert(variant).second) {  // (in the file from an earlier session)
+                lock.lock();
+                continue;
+            }
+        }
         std::lock_guard file_lock(g_pack_file_mutex);
         struct Relock {
             std::unique_lock<std::mutex>& l;
@@ -1144,25 +1205,25 @@ void pack_writer() {
 
 void record_shader(const nvn::ProgramStage& stage, size_t bound, uint64_t print) {
     if (!print || !stage.control || NVN_FLAG("no_shader_record")) return;
-    std::lock_guard lock(g_pack_mutex);
-    if (!g_pack_read) {
-        g_pack_read = true;
-        std::lock_guard file_lock(g_pack_file_mutex);
-        if (FILE* f = fopen((data_dir() + kPackName).c_str(), "rb")) {
-            std::vector<PackShader> in;
-            if (read_pack(f, in))
-                for (const PackShader& p : in) g_pack_prints.insert(p.print);
-            fclose(f);
-        }
-    }
-    if (!g_pack_prints.insert(print).second) return;
     // The code and its constants: up to the end of both (+0x700 where its constants begin, +0x704 where they end)
-    const auto* control = static_cast<const uint8_t*>(stage.control);
+    uint8_t control[kPackControl];
+    if (safe_copy(control, stage.control, kPackControl) != kPackControl) return;
     uint32_t begin = 0, end = 0;
     memcpy(&begin, control + 0x700, 4);
     memcpy(&end, control + 0x704, 4);
     const size_t size = std::min<size_t>(std::max(begin, end), bound);
     if (!size || size > 0x110000) return;
+    // Once per variant (its constants and control section), not per print (pack_variant)
+    std::vector<uint8_t> constants;
+    if (end > begin && begin < size) {
+        constants.resize(std::min<size_t>(end, size));
+        if (safe_copy(constants.data() + begin, reinterpret_cast<const uint8_t*>(stage.code) + begin, constants.size() - begin) !=
+            constants.size() - begin)
+            return;
+    }
+    const uint64_t variant = pack_variant(print, control, constants.data(), constants.size());
+    std::lock_guard lock(g_pack_mutex);
+    if (!g_pack_variants.insert(variant).second) return;
     uint32_t kind = 5;  // the stage, as the control section says it (0 vertex, 1 pixel, 2/3 tessellation, 4 geometry, 5 compute)
     memcpy(&kind, control + 0x714, 4);
     if (kind > 5) return;
@@ -1171,7 +1232,7 @@ void record_shader(const nvn::ProgramStage& stage, size_t bound, uint64_t print)
     memcpy(entry.data(), &print, 8);
     memcpy(entry.data() + 8, &kind, 4);
     memcpy(entry.data() + 12, &size32, 4);
-    safe_copy(entry.data() + 16, control, kPackControl);
+    memcpy(entry.data() + 16, control, kPackControl);
     if (safe_copy(entry.data() + 16 + kPackControl, reinterpret_cast<const void*>(stage.code), size) != size) return;
     g_pack_queue.push_back(std::move(entry));
     if (!g_pack_writer) {
@@ -1490,7 +1551,6 @@ void warmup_loop(std::string dir, bool holding) {
     const std::string paths[2] = {dir + kPackName, dir + kGamePackName};
     std::vector<PackShader> all;
     {
-        std::unordered_set<uint64_t> seen;
         for (uint32_t file = 0; file < 2; file++) {
             std::vector<PackShader> part;
             std::unique_lock lock(g_pack_file_mutex, std::defer_lock);  // (the writer appends to the first one)
@@ -1503,11 +1563,11 @@ void warmup_loop(std::string dir, bool holding) {
                 NVN_LOG("shader warm-up: %s isn't a pack this runtime reads\n", paths[file].c_str());
                 continue;
             }
-            for (PackShader& p : part)
-                if (seen.insert(p.print).second) {
-                    p.file = file;
-                    all.push_back(p);
-                }
+            // (every entry: a pack has one per variant now, and a shader in both packs is a cache hit the second time)
+            for (PackShader& p : part) {
+                p.file = file;
+                all.push_back(p);
+            }
         }
         if (all.empty()) return;
     }
@@ -1515,12 +1575,17 @@ void warmup_loop(std::string dir, bool holding) {
     const std::string done_path = spirv_cache_dir() + "/spirv_warm.done";
     std::unordered_set<uint64_t> done;
     nvn::spirv_cache::global().wait_loaded(std::chrono::seconds(120));  // (longer: a first start moves the old file here)
+    // Its entries (PackShader::entry) after an 8-byte header; one without it is the old list of prints, of no use now
+    static constexpr char kDoneMagic[8] = {'W', 'A', 'R', 'M', 'D', 'O', 'N', '2'};
     if (nvn::spirv_cache::global().stats().loaded == 0) {
         unlink(done_path.c_str());
     } else if (FILE* f = fopen(done_path.c_str(), "rb")) {
+        char magic[8] = {};
+        const bool current = fread(magic, 8, 1, f) == 1 && memcmp(magic, kDoneMagic, 8) == 0;
         uint64_t p;
-        while (fread(&p, 8, 1, f) == 1) done.insert(p);
+        while (current && fread(&p, 8, 1, f) == 1) done.insert(p);
         fclose(f);
+        if (!current) unlink(done_path.c_str());
     }
     // The shaders being translated when the last session died (a crash in the translator, not a stop from the player: those
     // leave the same trace, and at most `threads` shaders are lost to it, which the game then translates itself) go on a list
@@ -1546,7 +1611,7 @@ void warmup_loop(std::string dir, bool holding) {
     if (FILE* f = fopen(suspect_path.c_str(), "rb")) {
         uint64_t p;
         while (fread(&p, 8, 1, f) == 1)
-            if (!done.count(p) && !bad.count(p)) suspects.insert(p);
+            if (!bad.count(p)) suspects.insert(p);
         fclose(f);
     }
     const std::string kills_path = spirv_cache_dir() + "/spirv_warm.kills";
@@ -1590,7 +1655,7 @@ void warmup_loop(std::string dir, bool holding) {
         uint64_t p;
         std::vector<uint64_t> now_bad, now_suspect;
         while (fread(&p, 8, 1, f) == 1) {
-            if (!p || done.count(p) || bad.count(p)) continue;
+            if (!p || bad.count(p)) continue;
             if (suspects.count(p) || NVN_FLAG("no_warmup_suspects")) {
                 bad.insert(p);
                 suspects.erase(p);
@@ -1642,7 +1707,7 @@ void warmup_loop(std::string dir, bool holding) {
     const bool everything = complete || NVN_FLAG("warmup_all");
     std::vector<PackShader> todo;
     for (const PackShader& s : all) {
-        if (done.count(s.print) || bad.count(s.print)) continue;
+        if (done.count(s.entry()) || bad.count(s.print)) continue;
         const bool wanted = s.stage == 5 ? (everything || s.size >= kWarmMin) : (everything || s.file == 0);
         if (wanted) todo.push_back(s);
     }
@@ -1664,6 +1729,7 @@ void warmup_loop(std::string dir, bool holding) {
     NVN_LOG("shader warm-up (%s, %u thread%s): %zu shaders to build from the shader packs (%zu done before)\n",
             fast ? "fast" : "background", threads, threads == 1 ? "" : "s", todo.size(), done.size());
     FILE* done_file = fopen(done_path.c_str(), "ab");
+    if (done_file && fseeko(done_file, 0, SEEK_END) == 0 && ftello(done_file) == 0) fwrite(kDoneMagic, 8, 1, done_file);
     write_prep(0, todo.size());
     const auto start = std::chrono::steady_clock::now();
     std::atomic<size_t> next{0}, finished{0}, failed{0};
@@ -1863,7 +1929,8 @@ void warmup_loop(std::string dir, bool holding) {
             {
                 std::lock_guard lock(done_mutex);
                 if (done_file) {
-                    fwrite(&s.print, 8, 1, done_file);
+                    const uint64_t entry = s.entry();
+                    fwrite(&entry, 8, 1, done_file);
                     if (n % 25 == 0 || n == todo.size()) fflush(done_file);  // el resto, al cerrar: se rehace lo que falte
                 }
             }

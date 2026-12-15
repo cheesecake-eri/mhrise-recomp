@@ -26,7 +26,8 @@ import java.util.zip.ZipOutputStream;
 
 // The shader packs and the caches they go with (runtime/src/nnsdk/nvn/program.cpp, record_shader and warmup_loop):
 // <data>/rise_shaders.pack is the game's shaders in the "RSPK" format (version 1 and the count, then per shader its print
-// (8 bytes), stage (4: 5 is compute), code size (4), the 0x880-byte control section and the code). The runtime adds each
+// (8 bytes), stage (4: 5 is compute), code size (4), the 0x880-byte control section and the code), one per variant (the
+// print, its constants and control section: variantAt). The runtime adds each
 // shader the game uses; tools/rise_shader_pack.py makes one from the game's files on a PC, and ShaderPackBuilder makes
 // rise_shaders_game.pack with every one of them on the phone. Settings → Memory and shaders:
 //  - import a .pack, or a zip with one (merged into the one here, each shader once) and, in a zip this exported, the
@@ -150,15 +151,35 @@ final class ShaderPack {
 
     // How many of the pack's shaders earlier sessions already built
     static long done(File data) {
-        return cacheFile(data, DONE).length() / 8;
+        return Math.max(0, cacheFile(data, DONE).length() / 8 - 1);  // (its first 8 bytes: the header, program.cpp's kDoneMagic)
     }
 
     static String describe(Info i) {
         return String.format(Locale.ROOT, "%d shaders (%.1f MB)", i.shaders, i.bytes / 1048576.0);
     }
 
-    // The prints in a pack
-    private static Set<Long> prints(File pack) throws IOException {
+    // The variant of the entry at `at` (its 16-byte header, control section and code): one per pack, as the runtime keeps
+    // them (program.cpp's pack_variant, ShaderPackBuilder.variant)
+    private static long variantAt(RandomAccessFile f, long at, long print, long size) throws IOException {
+        byte[] control = new byte[CONTROL];
+        f.seek(at + 16);
+        f.readFully(control);
+        ByteBuffer c = ByteBuffer.wrap(control).order(ByteOrder.LITTLE_ENDIAN);
+        long begin = c.getInt(0x700) & 0xFFFFFFFFL, end = Math.min(c.getInt(0x704) & 0xFFFFFFFFL, size);
+        byte[] constants = new byte[0];
+        if (end > begin) {
+            constants = new byte[(int) (end - begin)];
+            f.seek(at + 16 + CONTROL + begin);
+            f.readFully(constants);
+        }
+        long h = print;
+        for (byte x : constants) h = (h ^ (x & 0xFF)) * 0x100000001b3L;
+        for (byte x : control) h = (h ^ (x & 0xFF)) * 0x100000001b3L;
+        return h;
+    }
+
+    // The variants in a pack
+    private static Set<Long> variants(File pack) throws IOException {
         Set<Long> out = new HashSet<>();
         try (RandomAccessFile f = new RandomAccessFile(pack, "r")) {
             byte[] head = new byte[16];
@@ -168,8 +189,9 @@ final class ShaderPack {
             for (long k = 0; k < count; k++) {
                 f.seek(at);
                 f.readFully(head);
-                out.add(b.getLong(0));
-                at += 16 + CONTROL + (b.getInt(12) & 0xFFFFFFFFL);
+                long size = b.getInt(12) & 0xFFFFFFFFL;
+                out.add(variantAt(f, at, b.getLong(0), size));
+                at += 16 + CONTROL + size;
             }
         }
         return out;
@@ -182,7 +204,7 @@ final class ShaderPack {
             Info i = read(into);
             return i != null ? i.shaders : 0;
         }
-        Set<Long> have = prints(into);
+        Set<Long> have = variants(into);
         int added = 0;
         try (RandomAccessFile in = new RandomAccessFile(from, "r"); RandomAccessFile out = new RandomAccessFile(into, "rw")) {
             byte[] head = new byte[16];
@@ -205,7 +227,7 @@ final class ShaderPack {
                 in.readFully(head);
                 long size = b.getInt(12) & 0xFFFFFFFFL;
                 int length = (int) (16 + CONTROL + size);
-                if (have.add(b.getLong(0))) {
+                if (have.add(variantAt(in, at, b.getLong(0), size))) {
                     byte[] entry = new byte[length];
                     in.seek(at);
                     in.readFully(entry);
