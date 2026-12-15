@@ -269,28 +269,28 @@ final class SettingsMenu {
                         "resolution_648", "resolution_720"});
         exclusive(tr("Aspect ratio", "宽高比"),
                 tr("The shape of the picture on your screen. 16:9 is the game's own, with black bars at the sides on a long "
-                        + "phone. With Render at the chosen shape on, the others draw the game at that shape: 21:9 or Stretch on "
+                        + "phone. The others draw the game at that shape (Wide picture: More of the world): 21:9 or Stretch on "
                         + "a long phone shows more of the world at the sides, with the HUD and menus at their own shape, from the "
-                        + "game's next start (until then the picture is widened from 16:9 in the village and quests). With it "
-                        + "off, the game's 16:9 picture is stretched to that shape.", "默认 16:9，长屏两侧留黑。开启“按所选比例渲染”时，其他选项按该比例绘制游戏：21:9 或铺满屏幕可看到更宽的视野，HUD 与菜单保持原有比例并贴靠各自一侧，下次启动生效（在此之前，村庄或任务中的 16:9 画面会被加宽）。关闭时，游戏的 16:9 画面被拉伸至该比例。"),
+                        + "game's next start (until then the picture is widened from 16:9 in the village and quests). Wide "
+                        + "picture below says how.", "默认 16:9，长屏两侧留黑。开启“按所选比例渲染”时，其他选项按该比例绘制游戏：21:9 或铺满屏幕可看到更宽的视野，HUD 与菜单保持原有比例并贴靠各自一侧，下次启动生效（在此之前，村庄或任务中的 16:9 画面会被加宽）。关闭时，游戏的 16:9 画面被拉伸至该比例。"),
                 new String[] {tr("Default (16:9)", "默认（16:9）"), tr("Force 4:3", "强制 4:3"), tr("Force 21:9", "强制 21:9"), tr("Force 16:10", "强制 16:10"), tr("Stretch to screen", "铺满屏幕")},
                 new String[] {null, "aspect_4_3", "aspect_21_9", "aspect_16_10", "aspect_stretch"});
-        flag(tr("Render at the chosen shape", "按所选比例渲染"),
-                tr("On: with an aspect ratio other than 16:9 the game renders at that shape itself, with more of the world at "
-                        + "the sides (and HUD shape below applies). Off: the game is left as it is and draws its own 16:9 "
-                        + "picture, which is stretched to the chosen shape (Stretch fills the screen), HUD included. Takes "
-                        + "effect on the next start.",
-                        "开启：选择 16:9 以外的宽高比时，游戏直接按该比例渲染，两侧可见更多场景（下方的 HUD 形状生效）。"
-                        + "关闭：不修改游戏，游戏仍绘制 16:9 画面，再连同 HUD 拉伸至所选比例（铺满屏幕则填满）。下次启动生效。"),
-                "no_native_aspect", true);
-        exclusive(tr("HUD shape", "HUD 形状"),
-                tr("How the game fills an aspect ratio other than 16:9. Original: the game renders at that shape and shows more "
-                        + "of the world at the sides, with the HUD and menus at their own shape. Stretched: the game's 16:9 picture "
-                        + "and its HUD are stretched out to the edges together. Takes effect on the next start.",
-                        "使用 16:9 以外的宽高比时游戏如何填满画面。原始比例：游戏按该比例渲染，两侧可见更多场景，HUD 与菜单保持原有比例。"
-                        + "拉伸：游戏的 16:9 画面连同 HUD 一起拉伸至边缘。下次启动生效。"),
-                new String[] {tr("Original", "原始比例"), tr("Stretched", "拉伸")},
-                new String[] {null, "hud_stretch"});
+        // One choice for how a shape other than 16:9 is filled. (It was two rows, Render at the chosen shape and HUD shape,
+        // whose "off" and "Stretched" did the same thing: the game's 16:9 picture and HUD stretched. An old hud_stretch
+        // becomes no_native_aspect here, which is what it did.)
+        if (has("hud_stretch")) {
+            put("hud_stretch", false);
+            put("no_native_aspect", true);
+        }
+        exclusive(tr("Wide picture", "宽画面"),
+                tr("How an aspect ratio other than 16:9 is filled. More of the world: the game draws that shape itself, so "
+                        + "the sides show more of the scene, at full height, with the HUD and menus at their own shape. "
+                        + "Stretch: the game's 16:9 picture and its HUD are stretched out to the shape. Takes effect on the "
+                        + "game's next start.",
+                        "选择 16:9 以外的宽高比时画面如何填满。更多视野：游戏直接按该比例绘制，两侧可见更多场景，高度不变，HUD 与菜单保持原有比例。"
+                        + "拉伸：游戏的 16:9 画面连同 HUD 一起拉伸至该比例。下次启动游戏生效。"),
+                new String[] {tr("More of the world", "更多视野"), tr("Stretch", "拉伸")},
+                new String[] {null, "no_native_aspect"});
         flag(tr("Expand into the cutout", "使用摄像头挖孔区域"),
                 tr("Use the strip beside the camera cutout too, as in Eden and Azahar. Off: Android keeps the picture clear "
                         + "of it. With a wider aspect ratio or Stretch, On shows the picture right to the edge. Takes "
