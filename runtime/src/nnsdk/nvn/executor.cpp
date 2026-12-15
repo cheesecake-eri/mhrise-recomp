@@ -2031,7 +2031,7 @@ private:
     };
     SetTable sets_cache_;
     bool cache_sets_ = true;   // interruptor no_set_cache (read_flags)
-    bool templates_ = false;   // interruptor plantillas (read_flags; apagado por defecto)
+    bool templates_ = true;    // interruptor no_templates (read_flags)
     bool skip_set1_ = true;    // interruptor no_skip_set1 (read_flags)
     // Escribe el set con la plantilla del layout (la crea con la primera escritura): false si no se puede (sin la función,
     // sin plantilla o con otra firma), y entonces escribe quien llama con vkUpdateDescriptorSets.
@@ -3846,7 +3846,11 @@ void Executor::read_flags() {
     typed_dummies_ = !NVN_FLAG("no_typed_reserve");
     image_base_120_ = !NVN_FLAG("image_base_128");
     cache_sets_ = !NVN_FLAG("no_set_cache");
-    templates_ = NVN_FLAG("templates");
+    // Descriptor sets written through an update template (one call with the layout's entries already known to the driver)
+    // instead of vkUpdateDescriptorSets with every write described again: the sets were ~6 ms of the executor's frame in
+    // a hunt. A set whose writes don't match its layout's template (an image without a view) still goes the old way.
+    // <datos>/no_templates: always the old way (it was <datos>/templates to turn this on).
+    templates_ = !NVN_FLAG("no_templates");
     skip_set1_ = !NVN_FLAG("no_skip_set1");
     memo_layout_ = !NVN_FLAG("no_layout_memo");
     buffer_cache_.watch = NVN_FLAG("watch_vertices");
