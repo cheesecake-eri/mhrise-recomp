@@ -1958,7 +1958,10 @@ private:
             }
             return nullptr;
         }
+        // Changes with every insert, clear and invalidation (the draw's buffer memo: Executor::BufferMemo)
+        uint64_t version() const { return version_; }
         void insert(uint64_t address, uint64_t size, VkBuffer buffer, VkDeviceSize offset) {
+            version_++;
             for (size_t i = slot(address, size), n = 0; n < kProbe; i = (i + 1) & (kSize - 1), n++) {
                 Slot& e = slots_[i];
                 if (e.epoch != epoch_ || (e.address == address && e.size == size)) {
@@ -1967,9 +1970,13 @@ private:
                 }
             }
         }
-        void clear() { epoch_++; }
+        void clear() {
+            epoch_++;
+            version_++;
+        }
         // La CPU (el ejecutor, por un comando) reescribió [address, address + size): las copias que lo tocan, fuera.
         void invalidate(uint64_t address, uint64_t size) {
+            version_++;
             for (uint64_t p = address >> kPageShift, end = (address + std::max<uint64_t>(size, 1) - 1) >> kPageShift; p <= end; p++)
                 writes_[page_slot(p)]++;
             invalidations_++;
@@ -1994,9 +2001,28 @@ private:
         }
         std::vector<Slot> slots_ = std::vector<Slot>(kSize);
         std::vector<uint32_t> writes_ = std::vector<uint32_t>(kPageSlots);  // escrituras por página (por hash)
-        uint64_t epoch_ = 1, invalidations_ = 0;
+        uint64_t epoch_ = 1, invalidations_ = 0, version_ = 0;
     };
     CopiedTable copied_;
+    // The draw's uniform and storage buffers as the last draw bound them (draw step 3): a draw with the same programs, the
+    // same buffer and texture bindings, nothing the executor wrote into game memory since (copied_'s version), the same
+    // overlays in the same places and the same layout and pools takes them as they are, without going through each
+    // resource again (its overlay, its mirror, the copy table, a staging copy). In a hunt ~55% of draws bound the same set
+    // as the draw before, and each one still walked ~5 buffers through all of that: most of the descriptors' 2.2 ms of
+    // "buffers" a frame. Not for a draw whose shaders write storage buffers (that keeps its GPU writes per draw), nor in
+    // the traced frame. <data>/no_buffer_memo (live): every draw as before.
+    struct BufferMemo {
+        bool valid = false;
+        const void* layout = nullptr;
+        const ProgramStage* stages[kStages]{};
+        uint64_t bindings = 0, copied = 0, overlays = 0, overlay_count = 0, epoch = 0;
+        std::vector<VkDescriptorBufferInfo> buffers;
+        std::vector<VkWriteDescriptorSet> writes;
+        std::vector<uint32_t> offsets;
+        std::vector<uint64_t> contents;
+    } buffer_memo_;
+    uint64_t bindings_gen_ = 1;       // bumped by every bind of a buffer, texture or sampler (BufferMemo)
+    uint64_t overlay_layout_gen_ = 0;  // an overlay made, moved or dropped (BufferMemo)
     // Sets 0 de gráficos ya escritos en este envío de Vulkan, por contenido: un draw con el mismo layout y lo mismo enlazado
     // (buffers y tamaños, vistas y samplers: lo que guarda Layout::memo_key; los desplazamientos van en el bind) reutiliza
     // el set aunque no sea el del draw anterior con ese layout: cascadas de sombras, el pre-pase y el pase de color con el
@@ -2055,6 +2081,8 @@ private:
     // olvida (command buffer nuevo).
     VkDescriptorSet bound_set1_ = VK_NULL_HANDLE;
     VkPipelineLayout bound_set1_layout_ = VK_NULL_HANDLE, bound_set0_layout_ = VK_NULL_HANDLE;
+    VkDescriptorSet bound_set0_ = VK_NULL_HANDLE;  // set 0 bound now, with these dynamic offsets (skipped when the same)
+    std::vector<uint32_t> bound_set0_offsets_;
     uint64_t prof_copied_bytes_ = 0;
     // DEPURACIÓN (perfil): bytes copiados por (dirección, tamaño, si es SSBO y la etapa), para ver qué rangos pesan.
     std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> prof_copied_ranges_;  // clave -> (bytes, veces)
@@ -2310,6 +2338,7 @@ private:
     void note_erase(uint64_t start, const Overlay& o);
     // lost = false: lo suyo ya está en otro overlay (una unión lo copió): ni se cuenta ni se dice que se pierde.
     std::map<uint64_t, Overlay>::iterator erase_overlay(std::map<uint64_t, Overlay>::iterator it, bool lost = true) {
+        overlay_layout_gen_++;
         {
             std::lock_guard lock(wb_mutex_);
             wb_state_.erase(it->first);
@@ -2639,7 +2668,7 @@ private:
         uint64_t tex_checks = 0, tex_hashes = 0, tex_hash_bytes = 0, tex_hash_ns = 0;
         uint64_t ov_hashes = 0, ov_hash_bytes = 0, ov_hash_ns = 0, ov_watched = 0;
         uint64_t pool_scans = 0, pool_visits = 0, pool_memo = 0;
-        uint64_t sets_memo = 0, sets_map = 0, sets_new = 0, set_writes = 0, set_templates = 0;
+        uint64_t sets_memo = 0, sets_map = 0, sets_new = 0, set_writes = 0, set_templates = 0, buffer_memo = 0, set0_skipped = 0;
         uint64_t set_alloc_ns = 0, set_update_ns = 0, set_bind_ns = 0, set1_skipped = 0;
         uint64_t pipe_lookups = 0, pipe_memo = 0, pipe_binds = 0, layout_memo = 0, bindless_fast = 0;
         BufferCache::Prof vtx;
@@ -2938,6 +2967,7 @@ void Executor::begin() {
     bound_graphics_ = VK_NULL_HANDLE;  // un command buffer nuevo no tiene nada enlazado
     bound_set1_ = VK_NULL_HANDLE;
     bound_set1_layout_ = bound_set0_layout_ = VK_NULL_HANDLE;
+    bound_set0_ = VK_NULL_HANDLE;
     dynamic_valid_ = false;
     memset(bound_vb_buf_, 0, sizeof bound_vb_buf_);
     descriptor_epoch_++;
@@ -3141,6 +3171,7 @@ void Executor::compact_overlays() {
         o.revision = ++overlay_revision_;
         o.buffer = a.buffer;
         o.offset = a.offset + skew;
+        overlay_layout_gen_++;
         o.data = a.data + skew;
         o.size = k.bytes.size();
         o.cpu_hash = k.cpu_hash;
@@ -3942,6 +3973,7 @@ void Executor::apply(const Command& c) {
                 st_.viewport.minDepth = v.n;
                 st_.viewport.maxDepth = v.f;
             } else if constexpr (std::is_same_v<T, cmd::BindProgram>) {
+                bindings_gen_++;  // (a program bound again may carry new constants at the same address: BufferMemo)
                 // Bits de etapa: VERTEX 1, FRAGMENT 2, GEOMETRY 4, TESS_CONTROL 8, TESS_EVALUATION 16, COMPUTE 32.
                 static const Stage kBits[] = {Stage::Vertex, Stage::Fragment, Stage::Geometry,
                                               Stage::TessControl, Stage::TessEval, Stage::Compute};
@@ -3978,12 +4010,15 @@ void Executor::apply(const Command& c) {
                 for (size_t k = 0; k < v.ranges.size() && v.first + k < kMaxVertexBuffers; k++)
                     st_.vertex_buffers[v.first + k] = v.ranges[k];
             } else if constexpr (std::is_same_v<T, cmd::BindUniformBuffers>) {
+                bindings_gen_++;
                 StageBindings& b = st_.bindings[static_cast<int>(from_nvn_stage(v.stage))];
                 for (size_t k = 0; k < v.ranges.size() && v.first + k < kMaxUniforms; k++)
                     b.uniforms[v.first + k] = v.ranges[k];
             } else if constexpr (std::is_same_v<T, cmd::BindStorageBuffer>) {
+                bindings_gen_++;
                 if (v.index < kMaxStorage) st_.bindings[static_cast<int>(from_nvn_stage(v.stage))].storage[v.index] = v.range;
             } else if constexpr (std::is_same_v<T, cmd::BindTexture>) {
+                bindings_gen_++;
                 StageBindings& b = st_.bindings[static_cast<int>(from_nvn_stage(v.stage))];
                 if (v.index >= kMaxTextures) {
                 } else if (v.combined && separate_tables_) {
@@ -3992,6 +4027,7 @@ void Executor::apply(const Command& c) {
                     b.textures[v.index] = v.handle, b.combined[v.index] = v.combined;
                 }
             } else if constexpr (std::is_same_v<T, cmd::BindSampler>) {
+                bindings_gen_++;
                 StageBindings& b = st_.bindings[static_cast<int>(from_nvn_stage(v.stage))];
                 if (v.index < kMaxTextures) b.samplers[v.index] = v.handle;
             } else if constexpr (std::is_same_v<T, BlendState>) {
@@ -9375,10 +9411,27 @@ void Executor::draw_unmoved(const cmd::Draw& in) {
     uint8_t graphics_driver[kGraphicsDriverSize];
     bool graphics_driver_ready = false;
     uint8_t handles_cbuf[0x700];
-    for (int s = 0; s < kStages; s++) {
+    // (see BufferMemo: the last draw's buffers, if nothing they came from has changed)
+    static const bool memo_off = NVN_FLAG("no_buffer_memo");
+    const bool memo_ok = !memo_off && frame_ != trace_frame_ && !vigilar_nan_;
+    bool memo_hit = false, memo_unsafe = false;
+    if (memo_ok && buffer_memo_.valid && buffer_memo_.layout == &l && buffer_memo_.bindings == bindings_gen_ &&
+        buffer_memo_.copied == copied_.version() && buffer_memo_.overlays == overlay_layout_gen_ &&
+        buffer_memo_.overlay_count == overlays_.size() && buffer_memo_.epoch == descriptor_epoch_ &&
+        std::equal(std::begin(buffer_memo_.stages), std::end(buffer_memo_.stages), std::begin(st_.stages))) {
+        memo_hit = true;
+        buffers.assign(buffer_memo_.buffers.begin(), buffer_memo_.buffers.end());
+        writes.assign(buffer_memo_.writes.begin(), buffer_memo_.writes.end());
+        dynamic_offsets.assign(buffer_memo_.offsets.begin(), buffer_memo_.offsets.end());
+        contents.assign(buffer_memo_.contents.begin(), buffer_memo_.contents.end());
+        for (size_t k = 0; k < writes.size(); k++) writes[k].pBufferInfo = &buffers[k];  // (one buffer per write, in order)
+        if (prof_timing_) fine_.buffer_memo++;
+    }
+    for (int s = 0; s < kStages && !memo_hit; s++) {
         if (!st_.stages[s]) continue;
         for (const Resource& r : st_.stages[s]->shader.resources) {
             if (r.kind != Resource::UniformBuffer && r.kind != Resource::StorageBuffer) continue;
+            if (r.kind == Resource::StorageBuffer && r.is_written) memo_unsafe = true;
             BufferRange range{};
             const void* src = nullptr;
             if (r.kind == Resource::StorageBuffer) {
@@ -9517,6 +9570,23 @@ void Executor::draw_unmoved(const cmd::Draw& in) {
             writes.push_back(w);
         }
     }
+    if (!memo_hit) {
+        BufferMemo& m = buffer_memo_;
+        m.valid = memo_ok && !memo_unsafe && writes.size() == buffers.size();
+        if (m.valid) {
+            m.layout = &l;
+            std::copy(std::begin(st_.stages), std::end(st_.stages), std::begin(m.stages));
+            m.bindings = bindings_gen_;
+            m.copied = copied_.version();
+            m.overlays = overlay_layout_gen_;
+            m.overlay_count = overlays_.size();
+            m.epoch = descriptor_epoch_;
+            m.buffers.assign(buffers.begin(), buffers.end());
+            m.writes.assign(writes.begin(), writes.end());
+            m.offsets.assign(dynamic_offsets.begin(), dynamic_offsets.end());
+            m.contents.assign(contents.begin(), contents.end());
+        }
+    }
     prof_mark_sub(0, prof_sub);
     for (const Bound& b : textures) {
         if (b.r->kind == Resource::Image) {  // storage image: sin sampler
@@ -9599,8 +9669,18 @@ void Executor::draw_unmoved(const cmd::Draw& in) {
     const auto bind_t0 = prof_now();
     // Con otro layout que el del set 0 anterior, el set 1 enlazado puede quedar invalidado: se vuelve a enlazar.
     if (l.pipeline != bound_set0_layout_) bound_set1_ = VK_NULL_HANDLE;
-    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, l.pipeline, 0, 1, &set,
-                            static_cast<uint32_t>(dynamic_offsets.size()), dynamic_offsets.data());
+    // The same set, layout and offsets as the draw before (its buffers from the memo, or the same staging copies): bound
+    // already. The only other graphics binds in the command buffer are sets 1 and 2 with this same layout, which leave
+    // set 0 as it is. <data>/no_set0_skip (live): bound every draw as before
+    if (set == bound_set0_ && l.pipeline == bound_set0_layout_ && dynamic_offsets == bound_set0_offsets_ &&
+        !NVN_FLAG("no_set0_skip")) {
+        if (prof_timing_) fine_.set0_skipped++;
+    } else {
+        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_GRAPHICS, l.pipeline, 0, 1, &set,
+                                static_cast<uint32_t>(dynamic_offsets.size()), dynamic_offsets.data());
+        bound_set0_ = set;
+        bound_set0_offsets_.assign(dynamic_offsets.begin(), dynamic_offsets.end());
+    }
     bound_set0_layout_ = l.pipeline;
     if (bindless) {  // tras el set 0: enlazar el 0 con otro layout invalida el 1
         if (skip_set1_ && bindless == bound_set1_ && l.pipeline == bound_set1_layout_) {
@@ -10902,6 +10982,7 @@ const Executor::Overlay* Executor::merge_overlays(uint64_t address, uint64_t siz
         po.revision = ++overlay_revision_;
         po.buffer = pa.buffer;
         po.offset = pa.offset + pskew;
+        overlay_layout_gen_++;
         po.data = pa.data + pskew;
         po.size = pc.size;
         po.slot_offset = pa.offset, po.slot_size = piece_slot, po.slot_data = pa.data;
@@ -10931,6 +11012,7 @@ const Executor::Overlay* Executor::merge_overlays(uint64_t address, uint64_t siz
         o.revision = ++overlay_revision_;
         o.buffer = a.buffer;
         o.offset = a.offset + skew;
+        overlay_layout_gen_++;
         o.data = a.data + skew;
         o.size = size;
         o.slot_offset = a.offset, o.slot_size = slot_size, o.slot_data = a.data;
@@ -11027,6 +11109,7 @@ const Executor::Overlay* Executor::make_overlay(uint64_t address, uint64_t size,
     o.revision = ++overlay_revision_;
     o.buffer = a.buffer;
     o.offset = a.offset + skew;
+    overlay_layout_gen_++;
     o.data = a.data + skew;
     o.size = size;
     o.slot_offset = a.offset, o.slot_size = slot_size, o.slot_data = a.data;
@@ -12021,7 +12104,8 @@ bool Executor::blit(Texture& t, const VkRect2D& crop, VkImage dst, VkFormat form
     // Con el frame del juego por encima de ~28,5 ms ya no caben los 33,3 ms: entonces el blit lineal (~0,5 ms), con
     // histéresis para no cambiar de nitidez a cada frame. <datos>/fsr_always: FSR siempre, como antes.
     bool fsr_ok = true;
-    if (!NVN_FLAG("fsr_always")) {
+    // (SGSR 1, one pass straight into the screen, costs about what the blit does: no guard for it)
+    if (!NVN_FLAG("fsr_always") && !NVN_FLAG("sgsr")) {
         const int64_t gpu = frame_gpu_ns_.load(std::memory_order_relaxed);
         // (por lo que dura el frame ahora: 30 y 60 con sus medidas; otro límite del menú, dejando sitio a los ~4,8 ms del FSR)
         const int64_t period = frame_period_ns();
@@ -13350,11 +13434,12 @@ void Executor::profile_frame() {
                 f.ov_watched / frames, f.pool_scans / frames, f.pool_memo / frames, f.pool_visits / frames);
         NVN_LOG("perfil fino sets (por frame): %.0f del draw anterior, %.0f de la tabla, %.0f nuevos (%.0f descriptores, %.0f "
                 "con plantilla): reservar %.2f ms, escribir %.2f ms, enlazar %.2f ms; set 1 sin reenlazar %.0f; pipelines %.0f "
-                "búsquedas (%.0f del memo), %.0f enlaces; layouts del memo %.0f; set 1 con el layout ya hecho %.0f\n",
+                "búsquedas (%.0f del memo), %.0f enlaces; layouts del memo %.0f; set 1 con el layout ya hecho %.0f; buffers del draw "
+                "anterior tal cual %.0f; set 0 sin reenlazar %.0f\n",
                 f.sets_memo / frames, f.sets_map / frames, f.sets_new / frames, f.set_writes / frames, f.set_templates / frames,
                 f.set_alloc_ns / timed, f.set_update_ns / timed, f.set_bind_ns / timed, f.set1_skipped / frames,
                 f.pipe_lookups / frames, f.pipe_memo / frames, f.pipe_binds / frames, f.layout_memo / frames,
-                f.bindless_fast / frames);
+                f.bindless_fast / frames, f.buffer_memo / frames, f.set0_skipped / frames);
         fine_ = FineProf{};
         memset(prof_split_ns_, 0, sizeof prof_split_ns_);
     }

@@ -680,7 +680,11 @@ void log_pace(const nvn::Window& w) {
 // (30 jugando, 60 en las cargas). El paso del juego es variable (ver GameClock): entre 7,5 y 60 fps va a su velocidad, así
 // que bajar el límite ahorra GPU y batería sin cámara lenta; subirlo pide más. En las cargas el juego pide 60 y se le deja
 // (un límite bajo las alargaría).
+// fps_90 / fps_120 (experimental): above the Switch's 60. The game's step is measured (GameClock), so it should keep
+// its speed if it takes steps under one 60 Hz frame; the log says what step it takes (present: "above 60").
 int fps_cap() {
+    if (NVN_FLAG("fps_120")) return 120;
+    if (NVN_FLAG("fps_90")) return 90;
     if (NVN_FLAG("60fps")) return 60;
     if (NVN_FLAG("fps_45")) return 45;
     if (NVN_FLAG("fps_40")) return 40;
@@ -702,7 +706,7 @@ float game_max_fps(int cap) {
     if (ours == 0.0f || now != ours) wanted = now;  // lo ha cambiado el juego
     float target = wanted;
     if (cap) {
-        target = wanted >= 60.0f ? 60.0f : static_cast<float>(cap);
+        target = wanted >= 60.0f ? std::max(60.0f, static_cast<float>(cap)) : static_cast<float>(cap);
         if (now != target) max_fps = target;
         ours = target;
     } else if (ours != 0.0f) {
@@ -1167,6 +1171,20 @@ void nvn::present(Window& w, int index) {
             NVN_LOG("ritmo de presentación: %.1f ms por frame (%.0f fps)%s\n", period_ns / 1e6, 1e9 / period_ns,
                     cap ? " (límite del menú)" : "");
             logged_period = period_ns;
+        }
+        // Above 60 (experimental): the step the game takes, a few times, to see that it goes at its speed (a step
+        // under one 60 Hz frame) rather than faster (a step held at one frame: everything would run fast)
+        if (cap > 60) {
+            static int told = 0;
+            static clock::time_point last_told{};
+            if (told < 6 && clock::now() - last_told > std::chrono::seconds(5))
+                if (const GameClock* gc = game_clock()) {
+                    told++;
+                    last_told = clock::now();
+                    NVN_LOG("above 60: limit %d, the game's step %.2f frames of 60 Hz (%.1f ms a loop)%s\n", cap,
+                            gc->dt * 60.0f, gc->frame_ms,
+                            gc->dt * 60.0f > 0.98f ? ": held at one frame, the game may run fast" : ": its own speed");
+                }
         }
         const auto period = std::chrono::nanoseconds(period_ns);
         // Con frames de más de 20 ms se despierta 2 ms antes (FIFO pone el resto). A 60, en `next`: un frame de menos de

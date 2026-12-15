@@ -517,10 +517,17 @@ private:
             else snprintf(lines[n].text, sizeof lines[n].text, "HEAT N/A");
             lines[n++].color = h >= 0.95f ? kBad : h >= 0.8f ? kWarn : h < 0.0f ? kDim : kText;
         }
+        // Only while pipelines are being built (and 2 s after the last one, so a run of them doesn't blink the line on
+        // and off): "SHADERS 0" the rest of the time said nothing
         if (!NVN_FLAG("no_hud_shaders")) {
+            static std::chrono::steady_clock::time_point last_busy{};
             const int building = g_building.load(std::memory_order_relaxed);
-            snprintf(lines[n].text, sizeof lines[n].text, "SHADERS %d", std::max(building, 0));
-            lines[n++].color = building > 0 ? kWarn : kDim;
+            const auto now = std::chrono::steady_clock::now();
+            if (building > 0) last_busy = now;
+            if (building > 0 || (last_busy.time_since_epoch().count() && now - last_busy < std::chrono::seconds(2))) {
+                snprintf(lines[n].text, sizeof lines[n].text, "SHADERS %d", std::max(building, 0));
+                lines[n++].color = building > 0 ? kWarn : kDim;
+            }
         }
         // Debug → Detailed log or GPU breadcrumbs left on: the game runs at a third of its speed or less with either,
         // which looks like stutter and a low frame rate. Said here, so it isn't taken for the port being slow.

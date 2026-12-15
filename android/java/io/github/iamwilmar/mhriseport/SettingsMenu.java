@@ -322,10 +322,13 @@ final class SettingsMenu {
                         "GPU 来不及完成一帧时逐级降低分辨率，有余力时再升高。标准：最低为基础分辨率的 73%，从满分辨率开始。宽范围：最低为一半，每次加载后从低分辨率开始，GPU 跟得上时逐步升高（适合停在 73% 的弱机）。关闭：固定为基础分辨率。立即生效。"),
                 new String[] {tr("Standard (73-100 %)", "标准（73-100%）"), tr("Wide (50-100 %)", "宽范围（50-100%）"), tr("Off", "关")},
                 new String[] {null, "dynres_wide", "no_dynamic_resolution"});
-        flag(tr("FSR upscaling", "FSR 超分辨率"),
-                tr("AMD FSR 1 takes the 720p picture to the screen sharper than a plain scale. Off: linear scaling, a "
-                        + "little cheaper.", "使用 AMD FSR 1 将 720p 画面放大至屏幕。关闭后采用开销较低的线性缩放。"),
-                "no_fsr", true);
+        exclusive(tr("Upscaler", "超分辨率"),
+                tr("How the 720p picture is taken to the screen. FSR 1 (AMD): two passes, the sharpest. SGSR 1 (Qualcomm's "
+                        + "Snapdragon Game Super Resolution): one pass straight to the screen, lighter on the GPU, on any "
+                        + "phone. Linear: a plain scale, the cheapest. Applies at once.",
+                        "画面放大至屏幕的方式。FSR 1（AMD）：两次处理，最清晰。SGSR 1（高通骁龙游戏超分）：一次处理直接输出到屏幕，GPU 开销更低，适用于所有手机。"
+                        + "线性：普通缩放，开销最低。立即生效。"),
+                new String[] {"FSR 1", "SGSR 1", tr("Linear", "线性")}, new String[] {null, "sgsr", "no_fsr"});
         choice(tr("Picture filter", "画面滤镜"),
                 tr("A look over the whole picture. Balanced: a little sharper and livelier. Sharpen: detail only. "
                         + "Clarity: local contrast for the game's soft look. Vivid: stronger colour. Cinematic: soft "
@@ -359,13 +362,17 @@ final class SettingsMenu {
                 }, v -> ini.set("filter_strength", v == 1 ? null : v == 0 ? "35" : "100"));
 
         header(tr("Picture", "图像"));
-        final String[] caps = {null, "fps_20", "fps_25", "fps_40", "fps_45", "60fps"};
+        final String[] caps = {null, "fps_20", "fps_25", "fps_40", "fps_45", "60fps", "fps_90", "fps_120"};
         choice(tr("FPS limit", "帧率上限"),
                 tr("The game measures how long each frame takes, so between 20 and 60 fps it runs at its normal speed: "
                         + "fewer fps save GPU, heat and battery with no slow motion. 30 is the game's own (loading screens "
                         + "always ask for 60). 40 is even on 120 Hz screens; on a 60 Hz one, 40 and 45 judder a little. "
-                        + "Applies at once.", "20 至 60 帧之间游戏保持正常速度。限制帧率可降低功耗与发热。游戏默认 30 帧，加载画面请求 60 帧。40 帧适合 120 Hz 屏，在 60 Hz 屏上 40 和 45 帧可能轻微抖动。立即生效。"),
-                new String[] {tr("30 (the game's)", "30（游戏默认）"), "20", "25", "40", "45", "60"}, () -> {
+                        + "90 and 120 are experimental, above anything the Switch ran: for 90 and 120 Hz screens "
+                        + "with a GPU to spare; if the game seems to run too fast, go back to 60. Applies at once.",
+                        "20 至 60 帧之间游戏保持正常速度。限制帧率可降低功耗与发热。游戏默认 30 帧，加载画面请求 60 帧。40 帧适合 120 Hz 屏，在 60 Hz 屏上 40 和 45 帧可能轻微抖动。"
+                        + "90 和 120 帧为实验性选项，超出 Switch 原有上限，适合 90/120 Hz 屏且 GPU 有余量的设备；若游戏速度变快，请改回 60。立即生效。"),
+                new String[] {tr("30 (the game's)", "30（游戏默认）"), "20", "25", "40", "45", "60", tr("90 (experimental)", "90（实验性）"),
+                        tr("120 (experimental)", "120（实验性）")}, () -> {
                     for (int i = caps.length - 1; i > 0; i--)
                         if (has(caps[i])) return i;
                     return 0;
@@ -415,8 +422,8 @@ final class SettingsMenu {
         flag(tr("Memory", "内存"), tr("The game's own RAM, then the phone's used / total.", "显示游戏内存，以及设备已用和总内存。"), "no_hud_ram", true);
         flag(tr("Heat", "发热"), tr("How close the phone is to slowing itself down from heat (Android's own measure, Android 12 and "
                 + "later): at 100 % it throttles hard. Yellow from 80 %, red from 95 %.", "Android 12 及以上显示系统热压力。80% 起为黄色，95% 起为红色，达到 100% 时会明显降频。"), "no_hud_heat", true);
-        flag(tr("Shaders building", "正在编译着色器"), tr("Pipelines being made in the background right now. Above 0, a new effect or area is "
-                + "being prepared: short hitches then are that.", "正在后台构建的管线数量。大于零时正在准备新区域或特效，可能出现短暂停顿。"), "no_hud_shaders", true);
+        flag(tr("Shaders building", "正在编译着色器"), tr("Pipelines being made in the background, shown only while there are some: a new effect or "
+                + "area is being prepared, and short hitches then are that.", "仅在后台构建管线时显示其数量：表示正在准备新区域或特效，此时可能出现短暂停顿。"), "no_hud_shaders", true);
     }
 
     private void buildGraphics() {
@@ -2655,8 +2662,8 @@ final class SettingsMenu {
         "60fps", "adreno_turbo", "fast_textures", "cutout", "system_bars", "cool_down", "no_hud_heat", "no_tight_barriers", "tight_barriers", "barrier_bits", "int_attribs", "gpu_unswizzle", "async_present", "pipeline_threads_1", "pipeline_threads_3", "pipeline_threads_4", "fg_target_60", "fg_target_90", "fg_target_120", "dynamic_state", "vertex_input_state",
         "no_dynamic_state", "astc_cache_in_data_folder", "spirv_cache_in_data_folder", "bc_astc", "aspect_16_10", "aspect_21_9", "aspect_4_3", "aspect_stretch", "stretch_16_9", "hud_stretch", "no_native_aspect", "bindless_arrays", "breadcrumbs",
         "capture_button", "count_check", "depth_gequal", "dock_mode", "effects_lower", "effects_lowest", "fast_depth", "fps_20", "fps_25", "fps_40",
-        "fps_45", "gpu_occlusion", "hud_battery", "hud_cpu", "hud_frametime", "hud_gpu", "hud_ram", "hud_shaders", "no_hud_battery", "no_hud_cpu",
-        "no_hud_frametime", "no_hud_gpu", "no_hud_ram", "no_hud_shaders", "lsfg_no_guard", "keep_dead_functions", "log_lines", "low_memory", "no_format_lists", "memory_saver", "model_detail_high", "model_detail_low", "draw_distance_75", "draw_distance_50", "draw_distance_33", "draw_distance_25",
+        "fps_45", "fps_90", "fps_120", "gpu_occlusion", "hud_battery", "hud_cpu", "hud_frametime", "hud_gpu", "hud_ram", "hud_shaders", "no_hud_battery", "no_hud_cpu",
+        "no_hud_frametime", "no_hud_gpu", "no_hud_ram", "no_hud_shaders", "sgsr", "lsfg_no_guard", "keep_dead_functions", "log_lines", "low_memory", "no_format_lists", "memory_saver", "model_detail_high", "model_detail_low", "draw_distance_75", "draw_distance_50", "draw_distance_33", "draw_distance_25",
         "model_detail_lowest", "model_detail_min", "no_adpf", "no_af", "no_affinity", "no_ao", "no_async_shaders", "no_bindless_arrays", "no_bloom",
         "no_chromatic_aberration", "no_depth_of_field", "no_dynamic_resolution", "dynres_wide", "no_dynamic_shadows",
         "no_effect_ssr", "no_film_grain", "no_foliage_sway", "no_fps", "no_fsr", "no_fxaa", "no_god_rays",
