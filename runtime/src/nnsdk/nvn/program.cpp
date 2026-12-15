@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -28,6 +29,7 @@
 #include <unordered_set>
 #include <vector>
 #include <cxxabi.h>
+#include <cstdarg>
 #include <exception>
 
 #include "nnsdk/ini.h"
@@ -65,6 +67,7 @@ thread_local bool t_prefetch = false;
 thread_local bool t_cache_only = false, t_cache_missed = false;
 // The shader warm-up's thread (warmup_loop): its translations aren't logged one by one
 thread_local bool t_warm = false;
+bool shader_banned(uint64_t print);  // (the warm-up's bans, below)
 
 // Cambia si cambia lo que entra en la clave de la caché (translation_key) o cómo se usa lo traducido.
 // 2: Options::optimize_stages (spirv-opt).
@@ -607,6 +610,13 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
     // La clave de la traducción sin barreras: la que se guarda de las de la lista y la que queda si con ellas no se puede.
     const bool stripped_cacheable = cacheable && keep && translation_key(out, bound, options, false, stripped_key);
     const bool cached = cacheable && nvn::spirv_cache::global().find(key, out.shader);
+    if (!cached && !t_warm && shader_banned(print)) {
+        static std::atomic<int> said{0};
+        if (said++ < 16)
+            NVN_LOG("shader %016llx: banned by the warm-up (it hangs or ends the process when translated), its draws are "
+                    "skipped; its code is in <data>/shader_bad\n", static_cast<unsigned long long>(print));
+        return false;
+    }
     if (!cached && t_cache_only) {
         t_cache_missed = cacheable;
         return false;
@@ -1194,6 +1204,7 @@ void hold_release() {
     g_hold_cv.notify_all();
 }
 bool prep_skipped() { return access((data_dir() + "/shader_prep_skip").c_str(), F_OK) == 0; }
+std::string banned_path() { return spirv_cache_dir() + "/spirv_warm.bad"; }
 void write_prep(size_t done, size_t total) {
     g_prep_last_ms = steady_ms();
     const std::string path = data_dir() + "/shader_prep.txt", temp = path + ".tmp";
@@ -1214,6 +1225,36 @@ bool prep_holds() {
 // the log's pipe: the process is gone before it reaches log.txt (a crash showed only "Aborted" in two ShaderWarmup
 // threads). This writes the exception's type and what() through stdout, as the crash handler does, then aborts as before.
 // libnnsdk has its own libc++abi (c++_static), so it's set here, when it's loaded.
+// Shaders the warm-up has banned (spirv_warm.bad: ended two sessions, or ran past the time limit): the game doesn't
+// translate them either (the draws that need them are skipped, once logged), since translating one is what hangs or
+// takes the process down. Read from the file the first time it's asked, added to as the warm-up bans more.
+std::mutex g_banned_mutex;
+std::unordered_set<uint64_t> g_banned;
+bool g_banned_loaded = false;
+std::string banned_path();
+
+bool shader_banned(uint64_t print) {
+    std::lock_guard lock(g_banned_mutex);
+    if (!g_banned_loaded) {
+        g_banned_loaded = true;
+        if (FILE* f = fopen(banned_path().c_str(), "rb")) {
+            uint64_t p;
+            while (fread(&p, 8, 1, f) == 1) g_banned.insert(p);
+            fclose(f);
+        }
+    }
+    return g_banned.count(print) != 0;
+}
+
+void ban_shader(uint64_t print) {
+    std::lock_guard lock(g_banned_mutex);
+    if (!g_banned.insert(print).second) return;
+    if (FILE* out = fopen(banned_path().c_str(), "ab")) {
+        fwrite(&print, 8, 1, out);
+        fclose(out);
+    }
+}
+
 [[noreturn]] void log_terminate() {
     char thread[32] = "?";
     pthread_getname_np(pthread_self(), thread, sizeof thread);
@@ -1235,6 +1276,26 @@ bool prep_holds() {
     fflush(stdout);
     abort();
 }
+}  // namespace (the libc++ hook below is in std)
+// libc++ ends the process through __libcpp_verbose_abort for its own checks (an index past a vector's end, an empty
+// optional read, a length past max_size, ...): the message goes to Android's abort message only (the tombstone), not
+// to log.txt; the crash in the shader warm-up showed nothing but "Aborted". libc++ declares it weak to be replaced:
+// this writes it to the log first. libnnsdk links libc++ statically, so it's this library's.
+namespace std {
+[[noreturn]] void __libcpp_verbose_abort(const char* format, ...) noexcept {
+    char thread[32] = "?";
+    pthread_getname_np(pthread_self(), thread, sizeof thread);
+    char message[512];
+    va_list args;
+    va_start(args, format);
+    vsnprintf(message, sizeof message, format, args);
+    va_end(args);
+    printf("\n=== libc++ abort en '%s': %s\n", thread, message);
+    fflush(stdout);
+    abort();
+}
+}  // namespace std
+namespace {
 const bool g_terminate_logged = [] {
     std::set_terminate(log_terminate);
     return true;
@@ -1453,6 +1514,28 @@ void warmup_loop(std::string dir, bool holding) {
             fclose(f);
         }
     };
+    // A banned shader's control section and code from the pack, to <data>/shader_bad/<print>.bin: what the translator
+    // has to be fixed for (sent with a bug report)
+    auto dump_bad = [&](uint64_t print) {
+        const std::string bad_dir = dir + "/shader_bad";
+        mkdir(bad_dir.c_str(), 0755);
+        for (const PackShader& s : all) {
+            if (s.print != print) continue;
+            FILE* pack = fopen(paths[s.file].c_str(), "rb");
+            if (!pack) return;
+            std::vector<uint8_t> bytes(kPackControl + s.size);
+            const bool read = fseeko(pack, static_cast<off_t>(s.offset), SEEK_SET) == 0 && fread(bytes.data(), bytes.size(), 1, pack) == 1;
+            fclose(pack);
+            char name[48];
+            snprintf(name, sizeof name, "/%016llx.bin", static_cast<unsigned long long>(print));
+            if (read)
+                if (FILE* out = fopen((bad_dir + name).c_str(), "wb")) {
+                    fwrite(bytes.data(), bytes.size(), 1, out);
+                    fclose(out);
+                }
+            return;
+        }
+    };
     if (FILE* f = fopen(flight_path.c_str(), "rb")) {
         uint64_t p;
         std::vector<uint64_t> now_bad, now_suspect;
@@ -1477,32 +1560,10 @@ void warmup_loop(std::string dir, bool holding) {
             return out;
         };
         if (!now_bad.empty()) {
-            if (FILE* out = fopen(bad_path.c_str(), "ab")) {
-                fwrite(now_bad.data(), 8, now_bad.size(), out);
-                fclose(out);
-            }
+            for (uint64_t print : now_bad) ban_shader(print);
             NVN_LOG("shader warm-up: %zu shaders ended a session twice while being translated, skipped from now on "
                     "(their code in <data>/shader_bad):%s\n", now_bad.size(), list(now_bad).c_str());
-            const std::string bad_dir = dir + "/shader_bad";
-            mkdir(bad_dir.c_str(), 0755);
-            for (uint64_t print : now_bad)
-                for (const PackShader& s : all) {
-                    if (s.print != print) continue;
-                    FILE* pack = fopen(paths[s.file].c_str(), "rb");
-                    if (!pack) break;
-                    std::vector<uint8_t> bytes(kPackControl + s.size);
-                    const bool read = fseeko(pack, static_cast<off_t>(s.offset), SEEK_SET) == 0 &&
-                                      fread(bytes.data(), bytes.size(), 1, pack) == 1;
-                    fclose(pack);
-                    char name[48];
-                    snprintf(name, sizeof name, "/%016llx.bin", static_cast<unsigned long long>(print));
-                    if (read)
-                        if (FILE* out = fopen((bad_dir + name).c_str(), "wb")) {
-                            fwrite(bytes.data(), bytes.size(), 1, out);
-                            fclose(out);
-                        }
-                    break;
-                }
+            for (uint64_t print : now_bad) dump_bad(print);
         }
         if (!now_suspect.empty())
             NVN_LOG("shader warm-up: %zu shaders were being translated when the last session ended: tried again first, "
@@ -1558,6 +1619,15 @@ void warmup_loop(std::string dir, bool holding) {
     std::atomic<size_t> next{0}, finished{0}, failed{0};
     std::atomic<bool> stop{false};
     std::mutex done_mutex;
+    // What each worker is translating and since when, for the watchdog below
+    struct Running {
+        std::atomic<const PackShader*> shader{nullptr};
+        std::atomic<int64_t> since{0};
+        std::atomic<bool> abandoned{false};
+        bool heavy = false, solo = false;
+        int64_t said = 0;
+    };
+    std::array<Running, 16> running;
     auto work = [&](unsigned index) {
         if (index) {
             pthread_setname_np(pthread_self(), "ShaderWarmup");
@@ -1618,10 +1688,19 @@ void warmup_loop(std::string dir, bool holding) {
                 solo = suspects.count(s.print) != 0;
             }
             if (!gate_enter(threads, heavy, solo, stop, [&] { return lowered || !holding || hold_released(); })) break;
+            Running& me = running[index & 15];
             struct GateLeave {
                 bool heavy, solo;
-                ~GateLeave() { gate_leave(heavy, solo); }
-            } gate_leave_on_exit{heavy, solo};
+                std::atomic<bool>& abandoned;
+                ~GateLeave() {
+                    if (!abandoned.exchange(false)) gate_leave(heavy, solo);  // (the watchdog left the gate for it already)
+                }
+            } gate_leave_on_exit{heavy, solo, me.abandoned};
+            me.heavy = heavy;
+            me.solo = solo;
+            me.said = 0;
+            me.since = steady_ms();
+            me.shader = &s;
             flight(index, s.print);
             // (and the 4 KB past the end a snapshot of the game's memory has). With no memory for it right now: wait for
             // memory and try the same shader again, up to 5 times over ~30 s. Only then is it left out of spirv_warm.done,
@@ -1686,6 +1765,15 @@ void warmup_loop(std::string dir, bool holding) {
                 std::this_thread::sleep_for(std::chrono::seconds(3 + 3 * attempt));
                 while (available_mb() < 1024 && !stop.load()) std::this_thread::sleep_for(std::chrono::seconds(2));
             }
+            me.shader = nullptr;
+            if (me.abandoned.load()) {  // past the time limit: the watchdog banned it and counted it; nothing more here
+                if (const nvn::VkContext* c = nvn::vk()) {
+                    if (stage.module) vkDestroyShaderModule(c->device, stage.module, nullptr);
+                    if (stage.stripped_module) vkDestroyShaderModule(c->device, stage.stripped_module, nullptr);
+                }
+                flight(index, 0);
+                continue;
+            }
             if (out_of_memory) {
                 if (const nvn::VkContext* c = nvn::vk()) {
                     if (stage.module) vkDestroyShaderModule(c->device, stage.module, nullptr);
@@ -1741,6 +1829,46 @@ void warmup_loop(std::string dir, bool holding) {
             NVN_LOG("shader warm-up: thread %u stopped by an exception\n", index);
         }
     };
+    // The watchdog: a shader still translating after 30 s is named in the log (every 30 s); after 90 s it's taken as
+    // one the translator can't get through (MH Rise: 463f270f776cc95e ran past 3 minutes alone, and the process then
+    // aborted, two sessions running): banned at once (the game won't translate it either), its code copied to
+    // shader_bad, counted as done and its gate slot freed, so the warm-up and the game go on without it. The thread
+    // stays with it (a thread can't be stopped from outside) and drops it when it returns. The usual: under 2 s.
+    std::atomic<bool> watching{true};
+    std::thread watchdog([&] {
+        pthread_setname_np(pthread_self(), "WarmupWatch");
+        while (watching.load()) {
+            for (int i = 0; i < 20 && watching.load(); i++) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            const int64_t now = steady_ms();
+            for (Running& r : running) {
+                const PackShader* sh = r.shader.load();
+                if (!sh || r.abandoned.load()) continue;
+                const int64_t took = now - r.since.load();
+                if (took >= 90'000) {
+                    if (r.abandoned.exchange(true)) continue;
+                    ban_shader(sh->print);
+                    dump_bad(sh->print);
+                    gate_leave(r.heavy, r.solo);
+                    if (r.solo) {
+                        std::lock_guard lock(suspects_mutex);
+                        suspects.erase(sh->print);
+                        save_suspects(suspects);
+                    }
+                    failed++;
+                    finished.fetch_add(1);
+                    g_prep_last_ms = now;
+                    NVN_LOG("shader warm-up: %016llx (stage %d, %u bytes) still translating after %lld s: banned (the game "
+                            "skips its draws), its code in <data>/shader_bad\n", static_cast<unsigned long long>(sh->print),
+                            static_cast<int>(sh->stage), static_cast<unsigned>(sh->size), static_cast<long long>(took / 1000));
+                } else if (took >= 30'000 && took - r.said >= 30'000) {
+                    r.said = took;
+                    NVN_LOG("shader warm-up: %016llx (stage %d, %u bytes) still translating, %lld s\n",
+                            static_cast<unsigned long long>(sh->print), static_cast<int>(sh->stage),
+                            static_cast<unsigned>(sh->size), static_cast<long long>(took / 1000));
+                }
+            }
+        }
+    });
     std::vector<std::thread> helpers;
     for (unsigned i = 1; i < threads; i++) {
         try {
@@ -1751,6 +1879,8 @@ void warmup_loop(std::string dir, bool holding) {
     }
     guarded(0);
     for (std::thread& t : helpers) t.join();
+    watching = false;
+    watchdog.join();
     if (done_file) fclose(done_file);
     if (flight_fd >= 0) close(flight_fd);
     write_prep(finished.load(), todo.size());
