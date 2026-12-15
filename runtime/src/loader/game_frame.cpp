@@ -4,9 +4,9 @@
 // System.Single, the same way a script's call goes. The game puts its 16:9 back as it updates the camera, so it is set
 // after that, in BeginRendering, every frame; and back to 16:9 once when the aspect ratio returns to it.
 //
-// Rise's field of view is across the width: a wider shape alone keeps the width and cuts the height. So the field of
-// view is widened as much as the shape (tan of its half angle times the shape over 16:9), and the picture keeps the
-// game's height with more at the sides. The game's own value is the base each frame; when it didn't set one since
+// Rise's field of view is across the width: a wider shape alone keeps the width and cuts the height (with the game's
+// window widened too: game_window.cpp). So the field of view is widened as much as the shape (tan of its half angle
+// times the shape over 16:9), and the picture keeps the game's height with more at the sides. The game's own value is the base each frame; when it didn't set one since
 // ours, the base stays the one before.
 
 #include "loader/game_frame.h"
@@ -164,11 +164,17 @@ void widen_fov(uintptr_t context, uintptr_t camera, float factor) {
 void update_camera(uintptr_t context) {
     if (!g_camera.tried) resolve_camera();
     if (!g_camera.ok) return;
-    // The game renders at the picture's shape itself when it took the aspect ratio as its screen (nnsdk/oe.cpp): then
-    // its frame isn't stretched and its camera is its own. Only a 16:9 frame stretched wider needs the camera's shape.
+    // Two ways to a wider picture: the game rendering at that shape itself (its window patched: game_window.cpp), or its
+    // 16:9 frame stretched wider. Only the second needs the camera's shape set (the game's own follows its window). Both
+    // need the field of view widened: Rise's is across the width, so with the window alone a wider frame kept the same
+    // view across and lost some of it up and down (the picture looked shorter, not wider). Widened by the shape over
+    // 16:9, the height of the view stays the game's and the sides show more.
     const float shape = g_camera.picture_aspect();
     const float stretch = shape / g_camera.output_aspect();
-    const bool wide = shape > 0.5f && shape < 6.0f && std::fabs(stretch - 1.0f) > 0.01f;
+    const bool sane = shape > 0.5f && shape < 6.0f;
+    const bool stretched = sane && std::fabs(stretch - 1.0f) > 0.01f;
+    const float factor = sane ? shape / kGameAspect : 1.0f;
+    const bool wide = std::fabs(factor - 1.0f) > 0.01f;
     if (!wide && !g_camera.applied) {
         if (std::fabs(shape / kGameAspect - 1.0f) <= 0.01f && g_frames++ % 300 != 0) return;  // (16:9: now and then)
         if (std::fabs(shape / kGameAspect - 1.0f) > 0.01f && ++g_frames % 300 != 1) return;
@@ -190,14 +196,15 @@ void update_camera(uintptr_t context) {
         if (!told) printf("[wide] no main camera yet (scene %#lx, view %#lx)\n", scene, view), told = true;
         return;
     }
-    const float aspect = wide ? shape : kGameAspect;
+    // (the camera's shape: the stretched frame's, else the game's own frame's, which is its window's)
+    const float aspect = stretched ? shape : wide ? g_camera.output_aspect() : kGameAspect;
     const uintptr_t boxed = box_single(context, aspect);
     if (!boxed || !invoke(context, g_camera.set_aspect, camera, &boxed, 1)) {
         static bool told = false;
         if (!told) printf("[wide] the camera's set_AspectRatio failed (%s)\n", boxed ? "the game threw" : "no box"), told = true;
         return;
     }
-    widen_fov(context, camera, wide ? stretch : 1.0f);
+    widen_fov(context, camera, wide ? factor : 1.0f);
     if (wide) log_projection(context, camera, shape);
     if (g_camera.applied != wide) printf("[wide] camera at %.3f, field of view %.2f (the game's %.2f)\n", aspect, g_camera.our_fov, g_camera.base_fov);
     g_camera.applied = wide;

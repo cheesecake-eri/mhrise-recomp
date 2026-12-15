@@ -487,6 +487,9 @@ struct DynamicResolution {
     int settle = 0;          // frames of GPU samples still to see after a load before it may step down for anything short of a heavy overrun
     uint64_t disturbed = 0;  // the stalls counters' sum at the last frame (see below)
     int stalled_run = 0;     // frames in a row that were
+    float wrote = 0.0f;      // what this wrote last (0: nothing yet)
+    int overwritten = 0;     // frames, among the recent ones, that found something else there (the game writing it too)
+    int yield_frames = 0;    // frames left of leaving it to the game (see below)
 };
 DynamicResolution g_dynres;
 
@@ -517,6 +520,25 @@ void dynamic_resolution(int64_t period_ns) {
         d.count = d.next = 0;
         d.since_change = 1000;
         d.settle = 90;
+        d.wrote = 0.0f;  // (the game's own value now, and its 1,0 after: not someone else's)
+        return;
+    }
+    // Someone else writing it each frame (a game path this didn't know of): both writing it every frame made the scene's
+    // size alternate frame by frame, a flicker as fast as the screen. So: if what this wrote last isn't there 4 times
+    // within ~2 s (outside loads, above), it's left to the game for 10 s, and the log says so.
+    if (d.wrote != 0.0f && now != d.wrote) d.overwritten += 15;
+    else if (d.overwritten > 0) d.overwritten--;
+    if (d.yield_frames > 0) {
+        d.yield_frames--;
+        d.wrote = 0.0f;
+        return;
+    }
+    if (d.overwritten >= 60) {
+        static int said = 0;
+        if (said++ < 8) NVN_LOG("resolución dinámica: something else writes the game's ImageQualityRate too (%.3f, this wrote %.3f): left to it for 10 s\n", now, d.wrote);
+        d.overwritten = 0;
+        d.yield_frames = 300;
+        d.wrote = 0.0f;
         return;
     }
     const BaseResolution base = base_resolution();
@@ -529,6 +551,7 @@ void dynamic_resolution(int64_t period_ns) {
     if (NVN_FLAG("no_dynamic_resolution")) {
         d.level = 0;
         if (now != base.rate) *rate = base.rate;
+        d.wrote = base.rate;
         d.written = base.rate != 1.0f;
         return;
     }
@@ -557,14 +580,17 @@ void dynamic_resolution(int64_t period_ns) {
         const double budget = static_cast<double>(period_ns);
         auto last = [&](int k) { return d.samples[(d.next - 1 - k + 180) % 90]; };
         int level = d.level;
-        if (d.count >= 8 && d.since_change >= 15 && level + 1 < kLevels) {
-            double sum = 0;
-            int over = 0;
-            for (int k = 0; k < 8; k++) sum += last(k), over += last(k) > budget;
+        // Down a step when the last 30 frames' mean is over 93 % of the budget, or the last 8's over 125 % (a heavy
+        // overrun), and at least 60 frames (2 s at 30 fps) after the last change. Each change costs a frame of the TAA's
+        // history (a flash); it went down as soon as 2 of 8 frames were over, 15 frames apart, so a scene at the edge of
+        // the budget stepped 1.0 -> 0.733 within 2 s after every load and flashed at each step.
+        if (d.count >= 30 && d.since_change >= 60 && level + 1 < kLevels) {
+            double sum30 = 0, sum8 = 0;
+            for (int k = 0; k < 30; k++) sum30 += last(k), sum8 += k < 8 ? last(k) : 0;
             const bool cpu_fits = nvn::last_frame_run_ns() < 0.85 * budget;
             // (just after a load only a heavy overrun counts: the scene hasn't settled)
-            const bool heavy = sum / 8 > 1.25 * budget;
-            if ((sum / 8 > 0.91 * budget || over >= 2) && cpu_fits && (d.settle == 0 || heavy)) level++;
+            const bool heavy = sum8 / 8 > 1.25 * budget;
+            if ((sum30 / 30 > 0.93 * budget || heavy) && cpu_fits && (d.settle == 0 || heavy)) level++;
         }
         if (level == d.level && d.count >= 90 && d.since_change >= 90 && level > 0) {
             int64_t worst = 0;
@@ -587,6 +613,7 @@ void dynamic_resolution(int64_t period_ns) {
         *rate = want;
         d.written = d.written || want != 1.0f;
     }
+    d.wrote = want;
 }
 
 // Registro de ritmo (siempre, sin <datos>/verbose_log): cada 10 s, si hubo algún frame de más de 40 ms (por debajo de 30 fps,
