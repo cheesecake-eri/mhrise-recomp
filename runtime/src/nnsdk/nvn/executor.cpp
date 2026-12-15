@@ -2210,7 +2210,13 @@ private:
         VkDeviceMemory version_memory[kVersions]{};
         uint8_t* version_data[kVersions]{};
         uint64_t version_submit[kVersions]{};  // the last submit that read each copy
+        // What the GPU wrote inside it (overlays: compute skinning output, CopyBuffer destinations) as last laid over the
+        // copy of the game's memory: each part's start and revision. Empty: none.
+        std::vector<std::pair<uint64_t, uint64_t>> gpu_parts;
     };
+    // The GPU's writes inside a mirror, copied over it (after the game's pages): see mirror().
+    bool mirror_gpu_parts(Mirror& m, uint64_t base, VkBuffer dst, bool cpu_copied);
+    uint64_t prof_mirror_gpu_parts_ = 0;
     static constexpr uint64_t kMirrorMin = 1ull << 20, kMirrorPage = 64ull << 10, kMirrorBudget = 384ull << 20;
     std::map<uint64_t, Mirror> mirrors_;  // por dirección de inicio
     std::vector<Mirror> retired_mirrors_;
@@ -4728,6 +4734,7 @@ bool Executor::astc_self_test() {
     const char* why = nullptr;
     double mean = 0;
     int worst = 0;
+    bool gpu_busy = false;  // (the fence never signalled: what the GPU may still write isn't freed)
     do {
         VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         bi.size = out_at + kOut;
@@ -4776,7 +4783,7 @@ bool Executor::astc_self_test() {
             break;
         }
         VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        begin.flags = 0;  // (not one-time: a zero readback submits it again)
         vkBeginCommandBuffer(cb, &begin);
         const uint32_t params[3] = {kSize / 4, kSize / 4, 1};
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, astc_pipeline_);
@@ -4791,13 +4798,39 @@ bool Executor::astc_self_test() {
         VkSubmitInfo sub{VK_STRUCTURE_TYPE_SUBMIT_INFO};
         sub.commandBufferCount = 1;
         sub.pCommandBuffers = &cb;
-        VkResult r;
-        {
-            std::lock_guard qlock(vk_queue_mutex());
-            r = vkQueueSubmit(c->queue, 1, &sub, fence);
+        // Run, and read back. A readback of nothing but zero blocks (the shader wrote nothing yet visible, seen on Mali
+        // drivers as a one-off) is run once more before the encoder is turned off; a fence not signalled after 2 s gets
+        // 10 s more, and if the GPU may still be writing, the buffers are left allocated rather than freed under it.
+        // (Both from GameNative's Mesa wrapper, its BCn self-test of 2026-10-26.)
+        static const uint8_t kZero[16] = {};
+        bool written = false;
+        for (int attempt = 0; attempt < 2 && !why && !written; attempt++) {
+            if (attempt) {
+                memset(bytes + out_at, 0, kOut);
+                vkResetFences(c->device, 1, &fence);
+                NVN_LOG("ASTC: the GPU encoder's self-test read back only zero blocks: run again\n");
+            }
+            VkResult r;
+            {
+                std::lock_guard qlock(vk_queue_mutex());
+                r = vkQueueSubmit(c->queue, 1, &sub, fence);
+            }
+            if (r != VK_SUCCESS) {
+                why = "the submit failed";
+                break;
+            }
+            VkResult waited = vkWaitForFences(c->device, 1, &fence, VK_TRUE, 2'000'000'000ull);
+            if (waited == VK_TIMEOUT) waited = vkWaitForFences(c->device, 1, &fence, VK_TRUE, 10'000'000'000ull);
+            if (waited != VK_SUCCESS) {
+                why = "the submit didn't finish";
+                gpu_busy = waited == VK_TIMEOUT;
+                break;
+            }
+            for (uint32_t k = 0; k < kBlocks && !written; k++) written = memcmp(bytes + out_at + k * 16, kZero, 16) != 0;
         }
-        if (r != VK_SUCCESS || vkWaitForFences(c->device, 1, &fence, VK_TRUE, 2'000'000'000ull) != VK_SUCCESS) {
-            why = "the submit didn't finish";
+        if (why) break;
+        if (!written) {
+            why = "it wrote no blocks (twice)";
             break;
         }
         std::vector<uint8_t> back(kTexels);
@@ -4812,11 +4845,13 @@ bool Executor::astc_self_test() {
         // (one partition: a block with an edge comes out softer, but nothing near a wrong colour or a missing block)
         if (mean > 6.0 || worst > 96) why = "the blocks it wrote are wrong";
     } while (false);
-    if (fence) vkDestroyFence(c->device, fence, nullptr);
-    if (cb) vkFreeCommandBuffers(c->device, pool_, 1, &cb);
-    if (pool) vkDestroyDescriptorPool(c->device, pool, nullptr);
-    if (buffer) vkDestroyBuffer(c->device, buffer, nullptr);
-    if (memory) vkFreeMemory(c->device, memory, nullptr);
+    if (!gpu_busy) {
+        if (fence) vkDestroyFence(c->device, fence, nullptr);
+        if (cb) vkFreeCommandBuffers(c->device, pool_, 1, &cb);
+        if (pool) vkDestroyDescriptorPool(c->device, pool, nullptr);
+        if (buffer) vkDestroyBuffer(c->device, buffer, nullptr);
+        if (memory) vkFreeMemory(c->device, memory, nullptr);
+    }
     if (why)
         NVN_LOG("ASTC: the GPU encoder's self-test failed (%s; mean error %.2f, worst %d): big levels go to the CPU\n", why,
                 mean, worst);
@@ -10330,7 +10365,10 @@ const Executor::Mirror* Executor::mirror(uint64_t address, uint64_t size, VkDevi
         // A copy no submit in flight reads (the in-use one read by this submit too: never that one); none free, the
         // oldest once its submit is done. Then all of it from the game's memory: a direct mirror changes whole.
         m->checked = submit_index_;
-        if (!copy_bytes) return m;
+        if (!copy_bytes) {
+            mirror_gpu_parts(*m, base, m->buffer, false);
+            return m;
+        }
         const uint64_t done = completed_.load(std::memory_order_acquire);
         int pick = -1;
         for (int k = 1; k <= Mirror::kVersions && pick < 0; k++) {
@@ -10354,6 +10392,8 @@ const Executor::Mirror* Executor::mirror(uint64_t address, uint64_t size, VkDevi
         m->cur = pick;
         m->buffer = m->versions[pick];
         m->version_submit[pick] = submitted_.load(std::memory_order_relaxed) + 1;
+        m->gpu_parts.clear();  // (a fresh copy: whatever the GPU wrote goes on it again)
+        mirror_gpu_parts(*m, base, m->buffer, true);
         return m;
     }
     std::optional<LoadTimer> copy_timer;
@@ -10379,6 +10419,7 @@ const Executor::Mirror* Executor::mirror(uint64_t address, uint64_t size, VkDevi
         note_gpu_work();
         for (auto& [a, region] : copies) vkCmdCopyBuffer(cmd_, a.buffer, m->buffer, 1, &region);
         prof_mirror_preloads_++;
+        mirror_gpu_parts(*m, base, m->buffer, true);
         return m;
     }
     if (!copies.empty()) {
@@ -10390,7 +10431,72 @@ const Executor::Mirror* Executor::mirror(uint64_t address, uint64_t size, VkDevi
         for (auto& [a, region] : copies) vkCmdCopyBuffer(cmd_, a.buffer, m->buffer, 1, &region);
         full_barrier();
     }
+    mirror_gpu_parts(*m, base, m->buffer, !copies.empty());
     return m;
+}
+
+// A mirror copies the game's memory, but what the GPU wrote inside its range lives in overlays (and never reaches the
+// game's memory): a reader of the mirror read the bytes from before the GPU wrote them. After some quests the game puts
+// the output of its compute skinning and its CopyBuffer destinations inside ranges it also reads as whole buffers (the
+// logs: "espejo ...: la GPU escribe dentro"), and the meshes that read them came out exploded or blown out (Mali-G615,
+// Mali-G925, 2026-12). Now each check lays the GPU's parts over the copy (as gather_mixed does for one draw's stream):
+// the same bytes the memory would hold on the Switch, where the GPU writes the memory itself. Only what changed since
+// the last time (a part's revision), or all of it after the game's pages were copied over it again. The copies go after
+// those of the game's pages (with a barrier between: two copies to the same bytes are unordered without one) and before
+// any reader (the barrier after them, or preload_mirrors' one for the batch). <datos>/no_mirror_gpu_parts: as before.
+bool Executor::mirror_gpu_parts(Mirror& m, uint64_t base, VkBuffer dst, bool cpu_copied) {
+    static const bool off = NVN_FLAG("no_mirror_gpu_parts");
+    if (off || !dst || overlays_.empty() || !overlay_maybe_in(base, m.size)) {
+        m.gpu_parts.clear();
+        return false;
+    }
+    GatherParts parts;
+    gather_collect(base, m.size, &parts);
+    std::vector<std::pair<uint64_t, uint64_t>> now;
+    now.reserve(parts.size());
+    for (auto [o, start] : parts)
+        if (o->writers && o->buffer) now.push_back({start, o->revision});
+    if (now.empty() || (!cpu_copied && now == m.gpu_parts)) {
+        m.gpu_parts = std::move(now);
+        return false;
+    }
+    std::vector<VkBufferCopy> regions;
+    std::vector<VkBuffer> sources;
+    for (auto [o, start] : parts) {
+        if (!o->writers || !o->buffer) continue;
+        if (!cpu_copied) {  // unchanged since the last time: skip it
+            bool same = false;
+            for (auto [at, rev] : m.gpu_parts) same |= at == start && rev == o->revision;
+            if (same) continue;
+        }
+        const uint64_t from = std::max(base, start), to = std::min(base + m.size, start + o->size);
+        if (to <= from) continue;
+        regions.push_back({o->offset + (from - start), from - base, to - from});
+        sources.push_back(o->buffer);
+    }
+    m.gpu_parts = std::move(now);
+    if (regions.empty()) return false;
+    if (mirror_batch_) {
+        // preload_mirrors: the barrier before the batch made the overlays' writes visible; this one orders these copies
+        // after the game's pages just copied to the same buffer
+        full_barrier();
+        mirror_batch_barrier_ = true;
+    } else {
+        split_why_ = "lo de la GPU en un espejo";
+        end_render_pass();
+        st_.rt_dirty = true;
+        full_barrier();
+    }
+    note_gpu_work();
+    for (size_t k = 0; k < regions.size(); k++) vkCmdCopyBuffer(cmd_, sources[k], dst, 1, &regions[k]);
+    if (!mirror_batch_) full_barrier();
+    prof_mirror_gpu_parts_ += regions.size();
+    static int logged = 0;
+    if (logged++ < 16)
+        NVN_LOG("espejo %#llx+%llu KB: %zu partes escritas por la GPU puestas encima (frame %llu)\n",
+                static_cast<unsigned long long>(base), static_cast<unsigned long long>(m.size >> 10), regions.size(),
+                static_cast<unsigned long long>(frame_));
+    return true;
 }
 
 // Por defecto (<datos>/no_mirrors_at_start lo quita): los espejos que se leyeron en el último frame se revisan (y se suben sus páginas cambiadas)
@@ -13110,10 +13216,12 @@ void Executor::profile_frame() {
             prof_sub_us_[0] / timed, prof_sub_us_[1] / timed, prof_sub_us_[2] / timed, prof_sub_us_[3] / timed,
             prof_dispatch_us_ / timed, prof_draw_total_us_ / timed);
     NVN_LOG("perfil: %.2f MB de uniform/storage buffers copiados por frame; espejos: %zu (%llu MB), %.2f MB subidos por frame "
-            "(%.1f al empezar el envío); %llu directos, %.2f MB/frame escritos en ellos\n",
+            "(%.1f al empezar el envío); %llu directos, %.2f MB/frame escritos en ellos; %.1f partes de la GPU puestas encima por frame\n",
             prof_copied_bytes_ / double(period) / 1048576.0, mirrors_.size(), static_cast<unsigned long long>(mirror_bytes_ >> 20),
             prof_mirror_bytes_ / double(period) / 1048576.0, prof_mirror_preloads_ / double(period),
-            static_cast<unsigned long long>(prof_mirrors_direct_), prof_direct_bytes_ / double(period) / 1048576.0);
+            static_cast<unsigned long long>(prof_mirrors_direct_), prof_direct_bytes_ / double(period) / 1048576.0,
+            prof_mirror_gpu_parts_ / double(period));
+    prof_mirror_gpu_parts_ = 0;
     prof_mirror_bytes_ = 0;
     prof_direct_bytes_ = 0;
     prof_mirror_preloads_ = 0;

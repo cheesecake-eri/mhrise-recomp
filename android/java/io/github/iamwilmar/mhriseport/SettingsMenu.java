@@ -372,6 +372,14 @@ final class SettingsMenu {
                 }, v -> {
                     for (int i = 1; i < caps.length; i++) put(caps[i], i == v);
                 });
+        flag(tr("Even frame pacing", "均匀帧间隔"),
+                tr("When the FPS limit fits the screen's refresh rate evenly (30 on 60 Hz, 30 or 40 or 60 on 120 Hz), each "
+                        + "frame is given its own screen refresh to appear on, so all of them stay on screen equally long. "
+                        + "Without it, 30 fps can show frames for 16 and 50 ms in turn, which feels like stutter even at a "
+                        + "steady 30. Costs up to one frame of extra input delay. On by default. Applies at once.",
+                        "当帧率上限能整除屏幕刷新率时（60 Hz 下 30 帧，120 Hz 下 30、40 或 60 帧），为每帧指定显示的刷新时刻，使每帧停留时间相同。"
+                        + "关闭后 30 帧可能交替显示 16 和 50 毫秒，即使稳定 30 帧也会感觉卡顿。最多增加一帧输入延迟。默认开启，立即生效。"),
+                "no_present_grid", true);
         flag(tr("FPS counter", "帧率计数器"), tr("The fps number on the screen.", "在屏幕上显示帧率。"), "no_fps",
                 true);
         choice(tr("Overlay position", "悬浮窗位置"), tr("Where the counter and the box sit on the screen. Applies at once.", "帧率与指标框在屏幕上的位置。立即生效。"),

@@ -766,33 +766,91 @@ namespace {
 // Switch: no_present_grid in mhr.ini turns it off.
 class GridPacer {
 public:
-    // Fills `when` for the frame about to be presented; false: present it untimed.
+    // Fills `when` for the frame about to be presented (an id always, so the screen's times keep coming; a time only
+    // on the grid); false: present it without the struct.
+    //
+    // Slots as gu-native's present_pacing.c (khorne-hub/gu-native, from MH4U for Android's app_native/present_pacing):
+    //  - a frame's slot is the last one's plus n refreshes, or, if that is sooner than the margin from now, the first
+    //    refresh that is not (that frame is shown a refresh late, once); after a hitch of more than a period the cadence
+    //    starts again a refresh after it, so the frames after it don't carry its lateness;
+    //  - the margin is what the compositor needs to take a buffer for a refresh: two refreshes to start (the display's
+    //    presentation deadline isn't asked here), within half a refresh and three; a frame shown a refresh later than the
+    //    others a second time within 30 s raises it by 2 ms for good. Before, the time asked was "now" whenever the last
+    //    slot had passed: a buffer queued a few ms before a refresh missed it, and a 30 fps game showed its frames 16 and
+    //    50 ms in turn;
+    //  - frames that keep coming a whole refresh early (the game's limiter runs on its own clock) move the slots a
+    //    refresh earlier once they have for 2 s (doubled each time within 10 s, up to 32 s): before, slots more than two
+    //    frames ahead started over at "now", a visible jump each time;
+    //  - the refresh period is measured from the times past presents reached the screen (once they span 2 s), not taken
+    //    from vkGetRefreshCycleDurationGOOGLE alone (16.68 ms on a panel whose refreshes come every 16.667: slots chained
+    //    on it drift half a refresh in 15 s), and every slot is put on the grid of the newest refresh seen;
+    //  - those past times are read every half second, not every frame (each read is a call to SurfaceFlinger).
     bool next(nvn::VkContext* c, nvn::Window& w, int64_t period_ns, VkPresentTimeGOOGLE& when) {
         if (NVN_FLAG("no_present_grid") || !c->display_timing) return false;
         if (w.swapchain != swap_) start(c, w.swapchain);
         frame_rate(w, period_ns);
-        if (++presents_ == requery_at_) requery(c, w.swapchain);
-        if (refresh_ <= 0) return false;
-        const double holds = static_cast<double>(period_ns) / static_cast<double>(refresh_);
-        const int n = static_cast<int>(std::lround(holds));
-        if (n < 2 || std::fabs(holds - n) > 0.08) {
-            last_ = 0;
-            return false;
-        }
-        drain(c, w.swapchain);
-        const int64_t now = mono_ns(), step = n * refresh_;
-        int64_t desired = last_ ? last_ + step : now;
-        if (desired + refresh_ / 2 < now || desired > now + 2 * step) desired = now;  // late, or far ahead: start over
-        last_ = desired;
+        const int64_t now = mono_ns();
+        if (now - period_at_ >= 2'000'000'000) ask_period(c, now);
+        if (get_past_ && now - past_at_ >= 500'000'000) read_past(c, now);
         const uint32_t id = 0x80000001u + 2 * counter_++;  // odd with the top bit: LsfgPacer's ids never look like these
-        sent_[(id >> 1) % kRing] = {id, desired};
         when.presentID = id;
-        when.desiredPresentTime = static_cast<uint64_t>(std::max<int64_t>(desired - refresh_ / 2, 0));
+        when.desiredPresentTime = 0;  // (no time: the present's timing is still recorded)
+        const int64_t period = period_;
+        int n = 1;
+        if (period > 0 && period_ns > 0) {
+            const double holds = static_cast<double>(period_ns) / static_cast<double>(period);
+            n = static_cast<int>(std::lround(holds));
+            if (std::fabs(holds - n) > 0.08) n = 1;
+        }
+        if (period > 0 && (!margin_ || std::llabs(period - margin_period_) > period / 20)) {  // (again at a new rate)
+            margin_ = std::clamp<int64_t>(2 * period, period / 2, 3 * period);
+            margin_period_ = period;
+            margin_at_ = now;
+            NVN_LOG("present grid: the screen refreshes every %.3f ms (%.1f Hz), margin %.1f ms\n", period / 1e6, 1e9 / period,
+                    margin_ / 1e6);
+        }
+        if (n < 2 || vsync_ <= 0 || period <= 0) {  // not a whole fraction, or the grid not known yet: shown when ready
+            last_slot_ = last_frame_slot_ = run_since_ = 0;
+            anew_ = false;
+            return true;
+        }
         if (logged_n_ != n) {
             logged_n_ = n;
-            NVN_LOG("present grid: %d refreshes of %.2f ms a frame (%.1f fps)\n", n, refresh_ / 1e6,
-                    1e9 / step);
+            NVN_LOG("present grid: %d refreshes a frame (%.1f fps)\n", n, 1e9 / (n * period));
         }
+        const int64_t t = now + margin_;
+        int64_t earliest = on_grid(t);  // the first refresh of the grid at or after now + margin
+        if (earliest < t) earliest += period;
+        if (last_slot_ && last_slot_ < now - 4 * period * n) {  // nothing presented for a while: a new start
+            last_slot_ = last_frame_slot_ = run_since_ = moved_at_ = 0;
+            anew_ = false;
+        }
+        if (last_slot_) last_slot_ = on_grid(last_slot_);  // (the slots taken, on the newest grid)
+        if (last_frame_slot_) last_frame_slot_ = on_grid(last_frame_slot_);
+        int64_t slot = std::max(earliest, last_slot_);
+        const int64_t want = last_frame_slot_ + (anew_ ? period : n * period);
+        const bool late = last_frame_slot_ && want < earliest;
+        anew_ = late && earliest - want > period;
+        if (!last_frame_slot_ || want < earliest) {
+            if (moved_at_ && now - moved_at_ < 10'000'000'000) window_ = std::min<int64_t>(window_ * 2, 32'000'000'000);  // (moved too soon)
+            moved_at_ = run_since_ = 0;
+        } else {
+            slot = std::max(slot, want);
+            if (want - earliest >= period) {  // a whole refresh early
+                if (!run_since_) run_since_ = now;
+                if (now - run_since_ >= window_ && slot == want) {
+                    slot -= period;  // (still not before `earliest`)
+                    moved_at_ = now;
+                    run_since_ = 0;
+                }
+            } else {
+                run_since_ = 0;
+            }
+            slot = std::max(slot, last_slot_);
+        }
+        last_frame_slot_ = last_slot_ = slot;
+        sent_[(id >> 1) % kRing] = {id, slot, period};
+        when.desiredPresentTime = static_cast<uint64_t>(std::max<int64_t>(slot - period / 2, 0));
         return true;
     }
 
@@ -800,7 +858,7 @@ private:
     static constexpr uint32_t kRing = 64;
     struct Sent {
         uint32_t id = 0;
-        int64_t desired = 0;
+        int64_t slot = 0, period = 0;
     };
     static int64_t mono_ns() {
         timespec ts;
@@ -809,47 +867,76 @@ private:
     }
     void start(nvn::VkContext* c, VkSwapchainKHR swap) {
         swap_ = swap;
-        last_ = 0;
-        presents_ = 0;
-        requery_at_ = 30;
+        vsync_ = past_at_ = asked_ = ref_ = 0;
+        last_slot_ = last_frame_slot_ = run_since_ = moved_at_ = 0;
+        anew_ = false;
+        n_after_ = 0;
+        for (Sent& e : sent_) e = {};
         get_past_ = reinterpret_cast<PFN_vkGetPastPresentationTimingGOOGLE>(
             vkGetDeviceProcAddr(c->device, "vkGetPastPresentationTimingGOOGLE"));
-        refresh_ = 0;
-        read_refresh(c, swap);
-    }
-    void read_refresh(nvn::VkContext* c, VkSwapchainKHR swap) {
-        auto get = reinterpret_cast<PFN_vkGetRefreshCycleDurationGOOGLE>(
+        get_refresh_ = reinterpret_cast<PFN_vkGetRefreshCycleDurationGOOGLE>(
             vkGetDeviceProcAddr(c->device, "vkGetRefreshCycleDurationGOOGLE"));
+        ask_period(c, mono_ns());
+    }
+    // The period the system gives (the panel may change mode after a frame rate change: LTPO, heat): every 2 s. Another
+    // rate than before is measured anew from the screen's times.
+    void ask_period(nvn::VkContext* c, int64_t now) {
+        period_at_ = now;
         VkRefreshCycleDurationGOOGLE d{};
-        int64_t r = 0;
-        if (get && get(c->device, swap, &d) == VK_SUCCESS && d.refreshDuration >= 4'000'000 &&
-            d.refreshDuration <= 50'000'000)
-            r = static_cast<int64_t>(d.refreshDuration);
-        if (r != refresh_) {
-            if (r) NVN_LOG("present grid: the screen refreshes every %.2f ms (%.0f Hz)\n", r / 1e6, 1e9 / r);
-            refresh_ = r;
-            last_ = 0;
+        if (!get_refresh_ || get_refresh_(c->device, swap_, &d) != VK_SUCCESS || d.refreshDuration < 2'000'000 ||
+            d.refreshDuration > 50'000'000)
+            return;
+        const int64_t a = static_cast<int64_t>(d.refreshDuration);
+        if (!asked_ || std::llabs(a - asked_) > asked_ / 100) {
+            period_ = a;
+            ref_ = 0;
         }
+        asked_ = a;
     }
-    // The panel may change its own mode after a window frame rate change (LTPO, thermal): read its period again every
-    // 30 presents for 300, then every 600.
-    void requery(nvn::VkContext* c, VkSwapchainKHR swap) {
-        read_refresh(c, swap);
-        requery_at_ = presents_ + (presents_ < 300 ? 30 : 600);
+    // The grid's refresh nearest t (the newest refresh seen and the period)
+    int64_t on_grid(int64_t t) const {
+        const int64_t d = t - vsync_, p = period_;
+        return vsync_ + (d >= 0 ? (d + p / 2) / p : -((-d + p / 2) / p)) * p;
     }
-    // What the screen really did with the pictures we timed: move the grid by an eighth of how far each was off.
-    void drain(nvn::VkContext* c, VkSwapchainKHR swap) {
-        if (!get_past_) return;
-        uint32_t n = 0;
-        get_past_(c->device, swap, &n, nullptr);
-        n = std::min<uint32_t>(n, 16);
-        VkPastPresentationTimingGOOGLE past[16];
-        if (!n || get_past_(c->device, swap, &n, past) < 0) return;
-        for (uint32_t k = 0; k < n; k++) {
-            const Sent& s = sent_[(past[k].presentID >> 1) % kRing];
-            if (!(past[k].presentID & 0x80000000u) || s.id != past[k].presentID || !past[k].actualPresentTime) continue;
-            const int64_t err = static_cast<int64_t>(past[k].actualPresentTime) - s.desired;
-            if (std::llabs(err) < refresh_ && last_) last_ += err / 8;
+    // When the presents reached the screen: the newest is the grid's phase, the oldest and newest 2 s apart give the
+    // period; one of ours shown a refresh later than the others a second time within 30 s raises the margin.
+    void read_past(nvn::VkContext* c, int64_t now) {
+        past_at_ = now;
+        VkPastPresentationTimingGOOGLE t[16];
+        uint32_t n = 16;
+        const VkResult r = get_past_(c->device, swap_, &n, t);
+        if (r != VK_SUCCESS && r != VK_INCOMPLETE) return;
+        for (uint32_t i = 0; i < n; i++) {
+            const int64_t shown = static_cast<int64_t>(t[i].actualPresentTime);
+            if (shown <= 0 || shown > now || now - shown > 2'000'000'000) continue;
+            vsync_ = std::max(vsync_, shown);
+            if (asked_ > 0 && (!ref_ || shown < ref_)) {
+                ref_ = shown;
+            } else if (asked_ > 0 && shown - ref_ >= 2'000'000'000) {  // the refreshes between the two, counted
+                const int64_t k = (shown - ref_ + asked_ / 2) / asked_, m = k > 0 ? (shown - ref_ + k / 2) / k : 0;
+                if (m && std::llabs(m - asked_) <= asked_ / 100) {
+                    if (std::llabs(m - period_) > 20'000) NVN_LOG("present grid: the screen's refreshes come every %.4f ms\n", m / 1e6);
+                    period_ = m;
+                } else {
+                    ref_ = shown;  // (not that rate: measured anew)
+                }
+            }
+            const Sent& s = sent_[(t[i].presentID >> 1) % kRing];
+            if (!(t[i].presentID & 0x80000000u) || !(t[i].presentID & 1u) || s.id != t[i].presentID || !s.slot) continue;
+            // What a present reports is its slot's refresh plus what the display adds (some report every frame a whole
+            // refresh after its slot, steady all the same): late is against the least of the last 32 (shown - slot).
+            after_[n_after_++ % 32] = shown - s.slot;
+            int64_t base = INT64_MAX;
+            for (int a = 0; a < std::min(n_after_, 32); a++) base = std::min(base, after_[a]);
+            const bool late = n_after_ >= 8 && shown - s.slot > base + s.period / 2;
+            const bool again = late && last_late_ && now - last_late_ < 30'000'000'000;
+            if (late) last_late_ = now;
+            if (again && now - margin_at_ > 10'000'000'000 && margin_ && margin_ < 3 * s.period) {
+                last_late_ = 0;
+                margin_ = std::min<int64_t>(margin_ + 2'000'000, 3 * s.period);
+                NVN_LOG("present grid: a frame %.1f ms late, the margin is now %.1f ms\n", (shown - s.slot - base) / 1e6,
+                        margin_ / 1e6);
+            }
         }
     }
     // The game's frame rate as the window's: the highest it ran at in the last 5 s (a 60 <-> 30 switch every few
@@ -872,13 +959,19 @@ private:
         NVN_LOG("present grid: window frame rate %d fps%s\n", top_, r ? " (not taken)" : "");
         set_ = top_;
         set_for_ = w.native_window;
-        requery_at_ = presents_ + 30;  // the panel may switch within a few frames
+        period_at_ = 0;  // the panel may switch within a few frames: ask its period at the next present
     }
 
     VkSwapchainKHR swap_ = VK_NULL_HANDLE;
     PFN_vkGetPastPresentationTimingGOOGLE get_past_ = nullptr;
-    int64_t refresh_ = 0, last_ = 0, top_at_ = 0;
-    uint64_t presents_ = 0, requery_at_ = 30;
+    PFN_vkGetRefreshCycleDurationGOOGLE get_refresh_ = nullptr;
+    int64_t asked_ = 0, period_ = 0, period_at_ = 0, ref_ = 0, vsync_ = 0, past_at_ = 0;  // the screen's refreshes
+    int64_t margin_ = 0, margin_period_ = 0, margin_at_ = 0, last_late_ = 0;
+    int64_t after_[32]{};
+    int n_after_ = 0;
+    int64_t last_slot_ = 0, last_frame_slot_ = 0, run_since_ = 0, moved_at_ = 0, window_ = 2'000'000'000;  // the cadence
+    bool anew_ = false;
+    int64_t top_at_ = 0;
     uint32_t counter_ = 0;
     int top_ = 0, set_ = 0, logged_n_ = 0;
     void* set_for_ = nullptr;
