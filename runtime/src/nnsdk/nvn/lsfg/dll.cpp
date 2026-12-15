@@ -9,6 +9,7 @@
 // caché en disco: leer y recorrer la DLL cuesta milisegundos y Eden la recorre igual en cada arranque.
 
 #include "nnsdk/nvn/lsfg/dll.h"
+#include "nnsdk/nvn/lsfg/dxbc.h"
 
 #include <unistd.h>
 
@@ -205,13 +206,14 @@ std::vector<uint32_t> performance_ids() {
 const char* dll_status_name(DllStatus s) {
     switch (s) {
         case DllStatus::Ok: return "bien";
+        case DllStatus::Translated: return "Direct3D shaders, translated to SPIR-V (32-bit)";
         case DllStatus::NotFound: return "no está";
         case DllStatus::Unreadable: return "no se puede leer";
         case DllStatus::NotPortableExecutable: return "no es un PE";
         case DllStatus::MissingShaders: return "faltan shaders";
         case DllStatus::DirectXOnly:
-            return "only Direct3D shaders: use the Lossless.dll of Lossless Scaling's lsfg-vk beta branch (Steam: "
-                   "Properties, Betas)";
+            return "only Direct3D shaders, which couldn't be translated here: use the Lossless.dll of Lossless Scaling's "
+                   "lsfg-vk beta branch (Steam: Properties, Betas)";
     }
     return "?";
 }
@@ -228,7 +230,8 @@ std::string find_dll() {
     return {};
 }
 
-DllStatus load_shaders(const std::string& path, Modules& fp16, Modules& fp32, size_t* dll_bytes) {
+DllStatus load_shaders(const std::string& path, Modules& fp16, Modules& fp32, size_t* dll_bytes,
+                       std::string* translate_failed) {
     fp16.clear();
     fp32.clear();
     FILE* f = fopen(path.c_str(), "rb");
@@ -273,9 +276,23 @@ DllStatus load_shaders(const std::string& path, Modules& fp16, Modules& fp32, si
     }
     if (!fp16.empty() || !fp32.empty()) return DllStatus::Ok;
     auto generate = resources.find(shader::kGenerate);
-    if (generate != resources.end() && generate->second.size() >= 4 && memcmp(generate->second.data(), "DXBC", 4) == 0)
-        return DllStatus::DirectXOnly;
-    return DllStatus::MissingShaders;
+    if (generate == resources.end() || generate->second.size() < 4 || memcmp(generate->second.data(), "DXBC", 4) != 0)
+        return DllStatus::MissingShaders;
+    // Only Direct3D bytecode (the usual Lossless.dll): translated, as one 32-bit set (lsfg/dxbc.h)
+    if (!dxbc_available()) return DllStatus::DirectXOnly;
+    for (uint32_t id : performance_ids()) {
+        auto hit = resources.find(id);
+        std::vector<uint32_t> words;
+        std::string why;
+        if (hit == resources.end() || !translate_dxbc(hit->second.data(), hit->second.size(), &words, &why)) {
+            if (translate_failed) *translate_failed = "shader " + std::to_string(id) + ": " + (why.empty() ? "missing" : why);
+            fp32.clear();
+            return DllStatus::DirectXOnly;
+        }
+        renumber_bindings(words);
+        fp32.emplace(id, std::move(words));
+    }
+    return DllStatus::Translated;
 }
 
 bool audit_module(const std::vector<uint32_t>& w, bool float16, std::string* entry, std::vector<int>* bindings,

@@ -1,0 +1,32 @@
+#version 450
+// From Bloodframe (ducvd89/bloodframe, mako/luma.comp, MIT, Copyright (c) 2026 Cid), for lsfg/mako.cpp.
+// Bloodframe experimental motion estimator, independently implemented (MIT).
+// Luma pyramid: the finest level box-filters the full-resolution frame, further levels halve it
+// with a 4x4 binomial filter (four bilinear taps), which keeps repeating detail from aliasing.
+#extension GL_GOOGLE_include_directive : require
+#include "mako_common.glsl"
+layout(local_size_x=8, local_size_y=8) in;
+layout(binding=0, rgba8) uniform writeonly image2D dstImage;
+layout(binding=1) uniform sampler2D srcImage;
+void main() {
+    ivec2 cell=ivec2(gl_GlobalInvocationID.xy);
+    if(any(greaterThanEqual(cell,p.dst))) return;
+    vec2 lo=vec2(cell)/vec2(p.dst), hi=vec2(cell+1)/vec2(p.dst);
+    real luma=real(0);
+    if(p.mode==0) {
+        // radius x radius bilinear taps spread over the texel's footprint in the frame.
+        int n=clamp(p.radius,1,4);
+        const real3 weights=real3(0.299,0.587,0.114);
+        for(int y=0;y<n;++y) for(int x=0;x<n;++x) {
+            vec2 uv=mix(lo,hi,(vec2(x,y)+0.5)/float(n));
+            luma+=dot(real3(textureLod(srcImage,uv,0).rgb),weights);
+        }
+        luma/=real(n*n);
+    } else {
+        vec2 center=(lo+hi)*0.5, offset=0.75/vec2(p.src);
+        for(int y=-1;y<=1;y+=2) for(int x=-1;x<=1;x+=2)
+            luma+=real(textureLod(srcImage,center+vec2(x,y)*offset,0).r);
+        luma*=real(0.25);
+    }
+    imageStore(dstImage,cell,vec4(float(luma),0,0,1));
+}

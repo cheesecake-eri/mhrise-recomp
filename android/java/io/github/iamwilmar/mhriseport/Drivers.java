@@ -166,7 +166,7 @@ final class Drivers {
         File tmp = new File(c.getFilesDir(), "Lossless.dll.new");
         long total = 0;
         // The Vulkan shaders (SPIR-V, which starts 03 02 23 07) are only in the DLL of Lossless Scaling's lsfg-vk beta
-        // branch; the usual one has them as Direct3D bytecode alone, and the game falls back to the built-in generator
+        // branch; the usual one has them as Direct3D bytecode alone, which the game translates (lsfg/dxbc.h)
         int spirv = 0, last = 0;
         try (InputStream in = c.getContentResolver().openInputStream(uri); OutputStream out = new FileOutputStream(tmp)) {
             if (in == null) throw new IOException("couldn't open the file");
@@ -196,8 +196,9 @@ final class Drivers {
         if (gameFolder != null) new Ini(gameFolder).set("lsfg", "1");  // (on by default once it's there)
         String size = String.format(java.util.Locale.ROOT, "%.1f MB", total / 1048576.0);
         return spirv > 0 ? size
-                         : size + ", but it only has Direct3D shaders, so the built-in generator is used. For Lossless "
-                                 + "Scaling's own, take Lossless.dll from its lsfg-vk beta branch (Steam: Properties, Betas)";
+                         : size + ". It only has Direct3D shaders: the game translates them for the phone, which works but "
+                                 + "can look a little worse. Lossless.dll from Lossless Scaling's lsfg-vk beta branch (Steam: "
+                                 + "Properties, Betas) has its own Vulkan ones";
     }
 
     // ---- files ----------------------------------------------------------------------------------------------------------

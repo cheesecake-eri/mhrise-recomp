@@ -611,22 +611,50 @@ final class SettingsMenu {
         }
         File dll = Drivers.losslessDll(activity);
         File builtin = new File(folder, "fg_builtin");
-        boolean own = !dll.isFile() || builtin.exists();
+        // MAKO-FG (experimental, lsfg/mako.cpp): the player's own copy of the released model in <game folder>/mako
+        File makoFlag = new File(folder, "fg_mako");
+        boolean makoFiles = false;
+        for (File m : new File[] {new File(folder, "mako"), new File(folder, "mako/model")})
+            makoFiles |= new File(m, "weights.bin").isFile() && new File(m, "transport.spv").isFile();
+        boolean mako = makoFiles && makoFlag.exists();
+        boolean own = !dll.isFile() || builtin.exists() || mako;
         header(tr("Frame generation", "帧生成"));
         note(tr("Shows about twice the game's fps (30 → 60) by making a picture between each two of the game's. With your own "
                 + "Lossless.dll (from Lossless Scaling on Steam, Windows: in the program's folder; not included with the "
                 + "app) it can use Lossless Scaling's; otherwise the port's own.", "在相邻两帧之间生成中间帧，例如将 30 帧提升至 60 帧。可用内置算法，也可从自己的 Windows 版 Lossless Scaling 程序目录导入 Lossless.dll。"));
         toggle(tr("Frame generation", "帧生成"), tr("On or off while you play.", "游戏中可随时开关。"),
                 () -> has("lsfg") ? 1 : 0, v -> ini.set("lsfg", v != 0 ? "1" : "0"));
-        if (dll.isFile()) {
-            String[] kinds = {"Lossless Scaling", tr("Built-in", "内置")};
-            String size = String.format(java.util.Locale.ROOT, "%.1f MB", dll.length() / 1048576.0);
-            pick(tr("Generator", "帧生成算法"), tr("Lossless Scaling: sharper, heavier on the GPU (Lossless.dll, ", "Lossless Scaling 画质更清晰，GPU 开销也更大（Lossless.dll，") + size + tr("). Built-in: lighter, "
-                    + "runs on any GPU. Takes effect the next time the game starts.", "）。内置算法较轻量，适用于各种 GPU。下次启动生效。"), kinds, own ? 1 : 0, k -> {
-                if (k == 0) Drivers.deleteTree(builtin);
-                else builtin.mkdirs();
+        if (dll.isFile() || makoFiles) {
+            // The choices there are: Lossless Scaling with a Lossless.dll, the built-in one always, MAKO-FG with its files
+            java.util.List<String> kinds = new java.util.ArrayList<>();
+            java.util.List<Integer> ids = new java.util.ArrayList<>();  // 0 Lossless Scaling, 1 built-in, 2 MAKO-FG
+            if (dll.isFile()) { kinds.add("Lossless Scaling"); ids.add(0); }
+            kinds.add(tr("Built-in", "内置")); ids.add(1);
+            if (makoFiles) { kinds.add(tr("MAKO-FG (experimental)", "MAKO-FG（实验性）")); ids.add(2); }
+            int current = ids.indexOf(mako ? 2 : own ? 1 : 0);
+            String help = "";
+            if (dll.isFile())
+                help += tr("Lossless Scaling: sharper, heavier on the GPU (Lossless.dll, ", "Lossless Scaling 画质更清晰，GPU 开销也更大（Lossless.dll，")
+                        + String.format(java.util.Locale.ROOT, "%.1f MB", dll.length() / 1048576.0) + tr("). ", "）。");
+            help += tr("Built-in: lighter, runs on any GPU. ", "内置算法较轻量，适用于各种 GPU。");
+            if (makoFiles)
+                help += tr("MAKO-FG: a learned blend with Bloodframe's motion search, tried on few phones (if it can't run, the "
+                        + "built-in one is used). ", "MAKO-FG：学习型混合配合 Bloodframe 的运动估计，测试设备较少（无法运行时改用内置算法）。");
+            help += tr("Takes effect the next time the game starts.", "下次启动生效。");
+            pick(tr("Generator", "帧生成算法"), help, kinds.toArray(new String[0]), Math.max(current, 0), k -> {
+                int id = ids.get(k);
+                if (id == 1) builtin.mkdirs();
+                else Drivers.deleteTree(builtin);
+                if (id == 2) makoFlag.mkdirs();
+                else Drivers.deleteTree(makoFlag);
             });
         }
+        if (!makoFiles)
+            note(tr("MAKO-FG (experimental): put weights.bin and transport.spv from the MAKO-FG V1.24 release "
+                    + "(github.com/eugeniosegala/MAKO-FG, not included: CC BY-NC 4.0, non-commercial use only) in the "
+                    + "game folder's mako folder, and it appears under Generator.",
+                    "MAKO-FG（实验性）：将 MAKO-FG V1.24 发布包中的 weights.bin 和 transport.spv（github.com/eugeniosegala/MAKO-FG，"
+                    + "未附带；CC BY-NC 4.0，仅限非商业用途）放入游戏文件夹的 mako 目录，即可在“帧生成算法”中选择。"));
         exclusive(tr("Target", "目标帧率"),
                 tr("Off: one generated picture between each two real ones (30 → 60). With a target, as many as it takes to "
                         + "reach it, like Lossless Scaling's adaptive mode: at 20 real fps two (60), on a 120 Hz screen up "

@@ -55,7 +55,9 @@ add_library(nnsdk SHARED
   src/nnsdk/nvn/layout.cpp
   src/nnsdk/nvn/lsfg/chain.cpp
   src/nnsdk/nvn/lsfg/dll.cpp
+  src/nnsdk/nvn/lsfg/dxbc.cpp
   src/nnsdk/nvn/lsfg/framegen.cpp
+  src/nnsdk/nvn/lsfg/mako.cpp
   src/nnsdk/nvn/lsfg/motion.cpp
   src/nnsdk/nvn/state.cpp
   src/nnsdk/nvn/procs.cpp
@@ -119,6 +121,12 @@ target_compile_definitions(astcenc PRIVATE ASTCENC_NEON=1 ASTCENC_SVE=0 ASTCENC_
 target_compile_options(astcenc PRIVATE -w -O2)
 target_include_directories(astcenc PUBLIC ${EXTERNAL}/astcenc)
 target_link_libraries(nnsdk PRIVATE astcenc)
+# DXVK's DXBC to SPIR-V translator (zlib; runtime/external/dxbc, see its NOTE.md): the usual Lossless.dll's Direct3D
+# shaders made into Vulkan ones (nvn/lsfg/dxbc.cpp), as Bloodframe does
+add_subdirectory(${EXTERNAL}/dxbc dxbc EXCLUDE_FROM_ALL)
+target_compile_options(dxbc PRIVATE -w -O2)
+target_link_libraries(nnsdk PRIVATE dxbc)
+target_compile_definitions(nnsdk PRIVATE MHRISE_DXBC=1)
 target_include_directories(nnsdk PRIVATE ${EXTERNAL}/volk)
 target_compile_definitions(nnsdk PRIVATE VK_NO_PROTOTYPES VK_USE_PLATFORM_ANDROID_KHR)
 target_link_libraries(nnsdk PRIVATE adrenotools android mediandk aaudio z dl)

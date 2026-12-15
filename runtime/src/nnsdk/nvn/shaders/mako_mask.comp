@@ -1,0 +1,40 @@
+#version 450
+// From Bloodframe (ducvd89/bloodframe, mako/mask.comp, MIT, Copyright (c) 2026 Cid), for lsfg/mako.cpp.
+// Bloodframe experimental static-overlay detector, independently implemented (MIT).
+// A pixel that is identical in both frames although the motion around it says it should have
+// changed is a static overlay (HUD). The result is written in the layout the released transport
+// shader reads: one byte per pixel (0 or 255) and a bit plane of the same pixels.
+// One invocation owns 32 pixels of a row, so no two invocations write the same word.
+#extension GL_GOOGLE_include_directive : require
+#include "mako_common.glsl"
+layout(local_size_x=8, local_size_y=8) in;
+layout(binding=1) uniform sampler2D previousFrame;
+layout(binding=2) uniform sampler2D currentFrame;
+layout(binding=3) uniform sampler2D flowField;
+layout(binding=5, std430) writeonly buffer Masks { uint masks[]; };
+real peak(real3 v) {return max(v.x,max(v.y,v.z));}
+void main() {
+    ivec2 word=ivec2(gl_GlobalInvocationID.xy);
+    int byteWords=(p.full.x+3)/4, bitWords=(p.full.x+31)/32;
+    if(word.x>=bitWords || word.y>=p.full.y) return;
+    uint bits=0u; uint bytes[8]=uint[8](0u,0u,0u,0u,0u,0u,0u,0u);
+    vec2 pixelUv=1.0/vec2(p.full);
+    vec2 d=vec2(0);
+    for(int i=0;i<32;++i) {
+        ivec2 pixel=ivec2(word.x*32+i,word.y);
+        if(pixel.x>=p.full.x) break;
+        vec2 uv=(vec2(pixel)+0.5)*pixelUv;
+        // The motion field is smooth: one lookup per four pixels, in pixels of the frame.
+        if((i&3)==0) d=textureLod(flowField,uv,0).xy*vec2(p.full)/vec2(p.grid);
+        if(dot(d,d)<4.0) continue;
+        real3 a=real3(texelFetch(previousFrame,pixel,0).rgb), b=real3(texelFetch(currentFrame,pixel,0).rgb);
+        if(peak(abs(a-b))>real(1.5/255.0)) continue;
+        real3 movedA=real3(textureLod(previousFrame,uv-0.5*d*pixelUv,0).rgb);
+        real3 movedB=real3(textureLod(currentFrame,uv+0.5*d*pixelUv,0).rgb);
+        if(max(peak(abs(movedA-a)),peak(abs(movedB-b)))<real(6.0/255.0)) continue;
+        bits|=1u<<uint(i);
+        bytes[i>>2]|=255u<<uint(8*(i&3));
+    }
+    for(int j=0;j<8;++j) if(word.x*8+j<byteWords) masks[word.y*byteWords+word.x*8+j]=bytes[j];
+    masks[byteWords*p.full.y+word.y*bitWords+word.x]=bits;
+}

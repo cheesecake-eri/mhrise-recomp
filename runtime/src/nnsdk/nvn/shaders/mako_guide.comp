@@ -1,0 +1,35 @@
+#version 450
+// From Bloodframe (ducvd89/bloodframe, mako/guide.comp, MIT, Copyright (c) 2026 Cid), for lsfg/mako.cpp.
+// Bloodframe experimental motion estimator, independently implemented (MIT).
+// Guidance for one output time, in the layout the released transport shader reads: five planes of
+// grid cells, two backward-warp vectors (to the previous and to the current frame, in grid cells)
+// and a visibility logit (positive: trust the previous frame's sample).
+#extension GL_GOOGLE_include_directive : require
+#include "mako_common.glsl"
+layout(local_size_x=8, local_size_y=8) in;
+layout(binding=1) uniform sampler2D flowField;
+layout(binding=4, std430) writeonly buffer Guide { float guide[]; };
+void main() {
+    ivec2 cell=ivec2(gl_GlobalInvocationID.xy);
+    if(any(greaterThanEqual(cell,p.grid))) return;
+    int stride=p.grid.x*p.grid.y, index=cell.y*p.grid.x+cell.x;
+    vec2 d=vec2(0); float visibility=0;
+    if(p.mode==0) {
+        vec2 cellUv=1.0/vec2(p.grid);
+        vec2 uv=(vec2(cell)+0.5)*cellUv;
+        // The field is anchored at the middle of the pair; follow the vector to this output time.
+        d=textureLod(flowField,uv,0).xy;
+        uv-=(p.time-0.5)*d*cellUv;
+        d=textureLod(flowField,uv,0).xy;
+        // Converging motion covers content (only the previous frame still shows it); diverging
+        // motion uncovers content (only the current frame shows it). Uniform motion stays neutral.
+        float divergence=0.5*(textureLod(flowField,uv+vec2(cellUv.x,0),0).x-textureLod(flowField,uv-vec2(cellUv.x,0),0).x
+            +textureLod(flowField,uv+vec2(0,cellUv.y),0).y-textureLod(flowField,uv-vec2(0,cellUv.y),0).y);
+        divergence-=clamp(divergence,-0.2,0.2);
+        visibility=clamp(-3.0*divergence,-4.0,4.0);
+    }
+    vec2 a=-p.time*d, b=(1.0-p.time)*d;
+    guide[index]=a.x; guide[stride+index]=a.y;
+    guide[2*stride+index]=b.x; guide[3*stride+index]=b.y;
+    guide[4*stride+index]=visibility;
+}

@@ -1,0 +1,21 @@
+#version 450
+// From Bloodframe (ducvd89/bloodframe, mako/smooth.comp, MIT, Copyright (c) 2026 Cid), for lsfg/mako.cpp.
+// Bloodframe experimental motion estimator, independently implemented (MIT).
+// Outlier removal: component-wise 3x3 median of the finest motion field.
+#extension GL_GOOGLE_include_directive : require
+#include "mako_common.glsl"
+layout(local_size_x=8, local_size_y=8) in;
+layout(binding=0, rgba16f) uniform writeonly image2D dstFlow;
+layout(binding=1) uniform sampler2D srcFlow;
+real2 v[9];
+void order(int a,int b) {real2 low=min(v[a],v[b]);v[b]=max(v[a],v[b]);v[a]=low;}
+void main() {
+    ivec2 cell=ivec2(gl_GlobalInvocationID.xy);
+    if(any(greaterThanEqual(cell,p.dst))) return;
+    for(int y=0;y<3;++y) for(int x=0;x<3;++x)
+        v[y*3+x]=real2(texelFetch(srcFlow,clamp(cell+ivec2(x-1,y-1),ivec2(0),p.dst-1),0).xy);
+    float residual=texelFetch(srcFlow,cell,0).z;
+    order(1,2);order(4,5);order(7,8);order(0,1);order(3,4);order(6,7);order(1,2);order(4,5);order(7,8);
+    order(0,3);order(5,8);order(4,7);order(3,6);order(1,4);order(2,5);order(4,7);order(4,2);order(6,4);order(4,2);
+    imageStore(dstFlow,cell,vec4(vec2(v[4]),residual,1));
+}
