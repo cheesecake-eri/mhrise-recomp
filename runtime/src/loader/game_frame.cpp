@@ -11,11 +11,14 @@
 
 #include "loader/game_frame.h"
 
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
+#include <string>
+#include <utility>
 
 #include "loader/game_window.h"
 #include "loader/imports.h"
@@ -31,7 +34,6 @@ constexpr float kGameAspect = 16.0f / 9.0f;
 const Module* g_main = nullptr;
 std::unique_ptr<rise::Tdb> g_tdb;
 bool g_hooked = false;                 // (BeginRendering's entry is ours)
-void (*g_begin_rendering)(void*) = nullptr;
 
 struct Camera {
     bool tried = false, ok = false, applied = false;
@@ -210,33 +212,56 @@ void update_camera(uintptr_t context) {
     g_camera.applied = wide;
 }
 
-// BeginRendering, then ours
-void after_begin_rendering(void* instance) {
-    g_begin_rendering(instance);
+// The application's entries the camera is set after. BeginRendering alone was too late for the field of view: the
+// projection read back there was the widened one (at 21:9: across 0.9191, down 2.1445, the height of 16:9's view), but
+// the frame was drawn with the game's (the picture kept 16:9's view across and lost some up and down). The renderer takes the camera before
+// that, after the scripts have set it; so it's also set right after the behaviours' late update and the camera
+// entries, whichever of these this build has (each once per frame; setting it again with nothing changed in between
+// is a no-op: widen_fov keeps the game's base). The names found are logged once.
+constexpr const char* kCameraEntries[] = {"LateUpdateBehavior", "UpdateCamera", "PrepareRendering", "BeginRendering"};
+constexpr size_t kCameraEntryCount = sizeof kCameraEntries / sizeof kCameraEntries[0];
+void (*g_entry_original[kCameraEntryCount])(void*) = {};
+
+template <size_t N>
+void after_entry(void* instance) {
+    g_entry_original[N](instance);
     if (const uintptr_t context = vm_context()) update_camera(context);
 }
+template <size_t... N>
+constexpr auto make_wrappers(std::index_sequence<N...>) {
+    return std::array<void (*)(void*), sizeof...(N)>{after_entry<N>...};
+}
+constexpr auto kEntryWrappers = make_wrappers(std::make_index_sequence<kCameraEntryCount>{});
 
-// Puts after_begin_rendering in BeginRendering's slot (once via.Application exists: from the first frame)
+// Puts after_entry in the slots of the entries above (once via.Application exists: from the first frame)
 void hook_begin_rendering() {
     g_hooked = true;
     const uintptr_t app_slot = *reinterpret_cast<const uintptr_t*>(g_main->addr(rise::build::kApplicationSlot));
     const uintptr_t app = app_slot ? *reinterpret_cast<const uintptr_t*>(app_slot) : 0;
     const uintptr_t ro = g_main->addr(g_main->seg_off[1]), ro_end = ro + g_main->seg_size[1];
-    static const char kName[] = "BeginRendering";
+    std::string all, hooked;
     for (size_t i = 0; app && i < rise::build::kEntryCount; i++) {
         const uintptr_t row = app + rise::build::kEntryRows + rise::build::kEntryStride * i;
         const uintptr_t name = *reinterpret_cast<const uintptr_t*>(row);
-        if (name < ro || name + sizeof kName > ro_end || memcmp(reinterpret_cast<const void*>(name), kName, sizeof kName) != 0)
-            continue;
-        auto* slot = reinterpret_cast<void (**)(void*)>(row - 16);
-        const uintptr_t function = reinterpret_cast<uintptr_t>(*slot);
-        if (!function) break;
-        g_begin_rendering = *slot;
-        *slot = after_begin_rendering;
-        printf("[game] following BeginRendering (entry %zu)\n", i);
-        return;
+        if (name < ro || name >= ro_end) continue;
+        const char* text = reinterpret_cast<const char*>(name);
+        const size_t length = strnlen(text, std::min<size_t>(64, ro_end - name));
+        if (length == 0 || length == 64) continue;
+        all += all.empty() ? "" : " ", all.append(text, length);
+        for (size_t k = 0; k < kCameraEntryCount; k++) {
+            if (g_entry_original[k] || strlen(kCameraEntries[k]) != length || memcmp(text, kCameraEntries[k], length) != 0)
+                continue;
+            auto* slot = reinterpret_cast<void (**)(void*)>(row - 16);
+            if (!*slot) break;
+            g_entry_original[k] = *slot;
+            *slot = kEntryWrappers[k];
+            hooked += hooked.empty() ? "" : ", ", hooked += kCameraEntries[k];
+            hooked += " (" + std::to_string(i) + ")";
+        }
     }
-    printf("[game] BeginRendering not found: the aspect ratio stretches the picture\n");
+    printf("[game] the application's entries: %s\n", all.c_str());
+    if (hooked.empty()) printf("[game] no camera entry found: the aspect ratio stretches the picture\n");
+    else printf("[game] the camera is set after: %s\n", hooked.c_str());
 }
 
 }  // namespace
