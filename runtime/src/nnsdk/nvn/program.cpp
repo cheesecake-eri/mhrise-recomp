@@ -128,7 +128,7 @@ void open_spirv_cache() {
                 }
             }
         }
-        nvn::spirv_cache::global().open(dir + "/spirv.bin", NVN_TRADUCTOR_HUELLA, legacy);
+        nvn::spirv_cache::global().open(dir + "/spirv.bin", NVN_TRADUCTOR_HUELLA, legacy, kKeyVersion);
         start_warmup();
     });
 }
@@ -1384,9 +1384,13 @@ long map_count() {
     return count;
 }
 
-// Peanuts Native's numbers (BuildMemory.plan, its shader build's translator calls at once): by the phone's RAM 4 at
-// 14 GB or more, 3 at 10 GB, 2 at 6.5 GB, else 1; at most 2 under 2.5 GB free and 1 under 1.5 GB; and halved for each
-// earlier session the warm-up didn't see to its end (g_warm_kills, up to 3 halvings), back to full once one finishes.
+// How many translate at once while the game is held: every warm-up thread (cores - 2, up to 6) while there's memory for
+// them, about 400 MB each above 1 GB kept free (a translation takes tens of MB; the big computes up to a few hundred, and
+// those run one at a time: kHeavyCode); 2 under 2.5 GB free, 1 under 1.5 GB. Peanuts' plan (4 at 14 GB, 3 at 10 GB) counts
+// whole build processes, each with its pipelines and its Python: taken for single translations it left half of the
+// phone idle and the preparation twice as long. Halved for each earlier session the warm-up didn't see to its end
+// (g_warm_kills, up to 3 halvings), which a player closing the app mid-preparation also counts: so it goes back to full
+// after 300 shaders built in this session, not only when a whole preparation finishes.
 std::atomic<int> g_warm_kills{0};
 
 long total_mb() {
@@ -1405,10 +1409,11 @@ long total_mb() {
 
 unsigned gate_slots(unsigned threads, bool game_running) {
     if (game_running) return 1;
-    const long total = total_mb(), mem = available_mb();
-    unsigned slots = total <= 0 ? 4 : total >= 14000 ? 4 : total >= 10000 ? 3 : total >= 6500 ? 2 : 1;
-    if (mem < 1500) slots = 1;
-    else if (mem < 2500) slots = std::min(slots, 2u);
+    const long mem = available_mb();
+    unsigned slots = std::max(threads, 1u);
+    if (mem > 0) slots = std::min<unsigned>(slots, static_cast<unsigned>(std::max(1L, (mem - 1000) / 400)));
+    if (mem > 0 && mem < 1500) slots = 1;
+    else if (mem > 0 && mem < 2500) slots = std::min(slots, 2u);
     for (int k = std::min(g_warm_kills.load(), 3); k > 0; k--) slots = std::max(1u, slots / 2);
     return std::clamp(slots, 1u, std::max(threads, 1u));
 }
@@ -1475,6 +1480,7 @@ void warmup_loop(std::string dir, bool holding) {
     }
     t_prefetch = true;  // (failures are not counted or dumped)
     t_warm = true;      // (nor logged one by one, nor recorded)
+    nvn::spirv_cache::fresh_only_here() = true;  // (the previous translator's output is what it redoes)
     // After the start, which loads plenty of its own (a held game has nothing else going on: straight away)
     if (!holding) std::this_thread::sleep_for(std::chrono::seconds(fast ? 5 : 60));
     else if (!nvn::vk()) return;  // (translations depend on the GPU: no device, nothing to prepare)
@@ -1675,6 +1681,7 @@ void warmup_loop(std::string dir, bool holding) {
             pthread_setname_np(pthread_self(), "ShaderWarmup");
             t_prefetch = true;
             t_warm = true;
+            nvn::spirv_cache::fresh_only_here() = true;
         }
         // Fast: low priority but not the lowest, and any core; background: the lowest, on the slow cores (set above).
         // Held: full priority until the game is let go
@@ -1845,6 +1852,11 @@ void warmup_loop(std::string dir, bool holding) {
                         ok ? "built" : "refused by the translator");
             }
             const size_t n = finished.fetch_add(1) + 1;
+            if (n == 300 && g_warm_kills.load()) {  // (300 built: whatever ended the last sessions isn't this)
+                g_warm_kills = 0;
+                save_kills(0);
+                NVN_LOG("shader warm-up: 300 built without trouble, back to all its threads\n");
+            }
             g_prep_last_ms = steady_ms();  // (the hold's three minutes count from the last shader done, not the last 25)
             {
                 std::lock_guard lock(done_mutex);
@@ -1933,6 +1945,9 @@ void warmup_loop(std::string dir, bool holding) {
         g_warm_kills = 0;
         save_kills(0);
     }
+    // Everything of both packs redone by this translator: the previous one's file isn't needed any more
+    if (!stop.load() && complete && next.load() >= todo.size() && finished.load() == todo.size())
+        nvn::spirv_cache::global().drop_previous();
     NVN_LOG("shader warm-up: finished, %zu of %zu in %.0f s\n", finished.load(), todo.size(),
             std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
 }
@@ -1942,7 +1957,18 @@ void start_warmup() {
     const std::string dir = data_dir();
     if (access((dir + kPackName).c_str(), R_OK) != 0 && access((dir + kGamePackName).c_str(), R_OK) != 0) return;
     unlink((dir + "/shader_prep_skip").c_str());  // (a skip is for one start)
-    const bool holding = prep_holds();
+    // A new translator with the previous one's spirv.bin kept (spirv.bin.prev, spirv_cache::Cache::load_previous): the
+    // game has a working translation of nearly everything already, so it isn't held; the warm-up redoes them in the
+    // background as the game plays, and the game translates on the spot only what neither has (new shaders, or the ones
+    // the old translator failed on).
+    open_spirv_cache();
+    nvn::spirv_cache::global().wait_loaded(std::chrono::seconds(60));
+    const size_t previous = nvn::spirv_cache::global().stats().previous;
+    const bool upgrading = previous > 0 && nvn::spirv_cache::global().stats().loaded < previous;
+    const bool holding = prep_holds() && !upgrading;
+    if (upgrading && prep_holds())
+        NVN_LOG("shader preparation: not held, the previous translator's %zu translations are used while this one "
+                "redoes them in the background\n", previous);
     if (holding) {
         std::lock_guard lock(g_hold_mutex);
         g_hold_released = false;

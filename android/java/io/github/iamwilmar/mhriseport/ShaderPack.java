@@ -80,8 +80,11 @@ final class ShaderPack {
     static long cacheBytes(File data) {
         long bytes = 0;
         for (File dir : new File[] {privateCacheDir(), data}) {
-            File f = dir != null ? new File(dir, "spirv.bin") : null;
-            if (f != null && f.isFile()) bytes += f.length();
+            if (dir == null) continue;
+            for (String name : new String[] {"spirv.bin", "spirv.bin.prev"}) {  // (.prev: the previous translator's, kept
+                File f = new File(dir, name);                                     // until this one has redone it)
+                if (f.isFile()) bytes += f.length();
+            }
         }
         return bytes;
     }
@@ -93,9 +96,11 @@ final class ShaderPack {
             if (dir == null) continue;
             new File(dir, "spirv.bin").delete();
             new File(dir, "spirv.bin.moving").delete();
+            new File(dir, "spirv.bin.prev").delete();
             new File(dir, DONE).delete();
-            new File(dir, "spirv_warm.bad").delete();
-            new File(dir, "spirv_warm.inflight").delete();
+            for (String warm : new String[] {"spirv_warm.bad", "spirv_warm.inflight", "spirv_warm.suspect", "spirv_warm.kills",
+                                             "spirv_warm.translator"})
+                new File(dir, warm).delete();
         }
     }
 
