@@ -129,8 +129,10 @@ void open_spirv_cache() {
             }
         }
         nvn::spirv_cache::global().open(dir + "/spirv.bin", NVN_TRADUCTOR_HUELLA, legacy, kKeyVersion);
-        start_warmup();
     });
+    // (The warm-up is started by the game's first program, nvnProgramInitialize, outside this call_once: started in here,
+    // its hold kept the call_once running, and every other caller, the warm-up's own threads in translate_stage among
+    // them, waited for it: nothing was translated during the hold until it gave up after three minutes.)
 }
 
 void cache_insert(const nvn::spirv_cache::Key& key, const nvnshader::Translated& t) {
@@ -1960,8 +1962,7 @@ void start_warmup() {
     // A new translator with the previous one's spirv.bin kept (spirv.bin.prev, spirv_cache::Cache::load_previous): the
     // game has a working translation of nearly everything already, so it isn't held; the warm-up redoes them in the
     // background as the game plays, and the game translates on the spot only what neither has (new shaders, or the ones
-    // the old translator failed on).
-    open_spirv_cache();
+    // the old translator failed on). (The cache is open: the caller, nvnProgramInitialize, opened it.)
     nvn::spirv_cache::global().wait_loaded(std::chrono::seconds(60));
     const size_t previous = nvn::spirv_cache::global().stats().previous;
     const bool upgrading = previous > 0 && nvn::spirv_cache::global().stats().loaded < previous;
@@ -1989,6 +1990,14 @@ void start_warmup() {
         }
     }
     g_hold_released = true;
+    lock.unlock();
+    g_hold_cv.notify_all();  // (the game's other threads waiting in wait_for_hold)
+}
+
+// The game's other threads making a program while the first one is held: they wait with it, as the hold means
+void wait_for_hold() {
+    std::unique_lock lock(g_hold_mutex);
+    while (!g_hold_released) g_hold_cv.wait_for(lock, std::chrono::seconds(1));
 }
 
 // --- Graphics shaders translated in the background ---
@@ -2402,6 +2411,11 @@ extern "C" {
 
 nvn::Boolean nvnProgramInitialize(void* program, void*) {
     open_spirv_cache();
+    // The game's first program starts the shader warm-up (and waits here while it holds the game); the others made
+    // meanwhile wait for the hold too
+    static std::atomic<bool> warm_started{false};
+    if (!warm_started.exchange(true)) start_warmup();
+    else wait_for_hold();
     g_programs.create(program);
     return 1;
 }
