@@ -26,6 +26,10 @@ final class TouchPad extends View {
     interface Host {
         void send(long buttons, int sticksOn, float lx, float ly, float rx, float ry);
         void touchPoint(int action, float x, float y, long timeNs, int width, int height);
+        // Camera swipe on the game's camera angle (camera_swipe.cpp): which axes it takes now (bit 0 across, bit 1 up
+        // and down), and a drag for them, in fractions of the screen's height
+        int cameraDirect();
+        void cameraSwipe(float dx, float dy);
         boolean modTouch(int action, int id, float screenX, float screenY);
         void tick();       // la vibración de un botón pulsado
         void openMenu();
@@ -193,13 +197,15 @@ final class TouchPad extends View {
         long mask;        // los botones que pulsa ahora
         int dirs;         // la cruceta: los brazos
         float dx, dy;     // en edición: la distancia del dedo al centro del control
-        boolean camera;   // a swipe on the game: it moves the right stick
+        boolean camera;   // a swipe on the game: it turns the camera
         float lastX, lastY;
         long lastT;
     }
-    // Camera swipe: a finger that drags on the game, away from the controls, turns the camera through the right stick, by
-    // how fast it moves (a phone game's swipe camera; the game only has a stick to turn it with). A tap still goes to the
-    // game's touch screen. The stick goes back to the middle when the finger stops.
+    // Camera swipe: a finger that drags on the game, away from the controls, turns the camera. Where the loader turns the
+    // game's camera angle itself (the player camera, once it has seen which way the stick turns it: camera_swipe.cpp)
+    // the drag goes there as a distance, so the same drag always turns the same amount; otherwise (menus, other cameras,
+    // the first moments) it goes through the right stick, by how fast the finger moves. A tap still goes to the game's
+    // touch screen. The stick goes back to the middle when the finger stops.
     private final Runnable cameraStop = () -> {
         rx = ry = 0;
         update();
@@ -435,13 +441,22 @@ final class TouchPad extends View {
 
     private static float clamp(float v, float lo, float hi) { return Math.max(lo, Math.min(hi, v)); }
 
-    // Full stick for a drag of about half the screen's height a second (at 100 %), smoothed over a few events
+    // On the camera's angle: the distance moved, as a fraction of the screen's height, times Swipe speed. On the stick:
+    // full stick for a drag of about half the screen's height a second (at 100 %), smoothed over a few events
     private void swipe(Finger f, long timeMs) {
         float dt = Math.max(timeMs - f.lastT, 4) / 1000f;
-        float gain = 2.0f * cfg.swipeSpeed / 100f / getHeight();
-        float vx = clamp((f.x - f.lastX) / dt * gain, -1, 1), vy = clamp((f.y - f.lastY) / dt * gain, -1, 1);
-        rx = rx * 0.4f + vx * 0.6f;
-        ry = ry * 0.4f + vy * 0.6f;
+        float speed = cfg.swipeSpeed / 100f;
+        float gain = 2.0f * speed / getHeight();
+        int direct = host.cameraDirect();
+        float mx = f.x - f.lastX, my = f.y - f.lastY;
+        if (direct != 0) {
+            float h = Math.max(getHeight(), 1);
+            host.cameraSwipe((direct & 1) != 0 ? mx / h * speed : 0, (direct & 2) != 0 ? my / h * speed : 0);
+        }
+        float vx = (direct & 1) != 0 ? 0 : clamp(mx / dt * gain, -1, 1);
+        float vy = (direct & 2) != 0 ? 0 : clamp(my / dt * gain, -1, 1);
+        rx = (direct & 1) != 0 ? 0 : rx * 0.4f + vx * 0.6f;
+        ry = (direct & 2) != 0 ? 0 : ry * 0.4f + vy * 0.6f;
         f.lastX = f.x;
         f.lastY = f.y;
         f.lastT = timeMs;

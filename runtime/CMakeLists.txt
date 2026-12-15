@@ -160,6 +160,7 @@ add_library(loader_core OBJECT
   src/loader/probe.cpp
   src/loader/game_frame.cpp
   src/loader/game_window.cpp
+  src/loader/camera_swipe.cpp
   src/loader/probe_slow.S
 )
 target_include_directories(loader_core PUBLIC src)

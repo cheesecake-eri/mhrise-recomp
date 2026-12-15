@@ -28,6 +28,7 @@
 #include <string>
 
 #include "adrenotools/driver.h"
+#include "loader/camera_swipe.h"
 #include "loader/crash.h"
 #include "loader/run.h"
 #include "nnsdk/host.h"
@@ -796,6 +797,16 @@ extern "C" JNIEXPORT void JNICALL Java_io_github_iamwilmar_mhriseport_GameActivi
         else if (was & (1u << (k / 2))) g_input.sticks[k] = g_pad_sticks[k].load();  // (soltado: vuelve el del mando)
     }
     publish();
+}
+
+// Camera swipe (camera_swipe.cpp): a drag on the game, in fractions of the screen's height with Swipe speed applied,
+// for the axes the game's camera angle is turned directly; and which those are now (bit 0 across, bit 1 up and down)
+extern "C" JNIEXPORT void JNICALL Java_io_github_iamwilmar_mhriseport_GameActivity_nativeCameraSwipe(JNIEnv*, jclass,
+                                                                                                    jfloat dx, jfloat dy) {
+    camera_swipe::add(dx, dy);
+}
+extern "C" JNIEXPORT jint JNICALL Java_io_github_iamwilmar_mhriseport_GameActivity_nativeCameraDirect(JNIEnv*, jclass) {
+    return static_cast<jint>(camera_swipe::direct());
 }
 
 // Un toque que no es de ningún control, para el panel del HUD: en píxeles de la vista, que mide view_w x view_h
