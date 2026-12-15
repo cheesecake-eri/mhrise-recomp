@@ -1906,28 +1906,6 @@ void warmup_loop(std::string dir, bool holding) {
                 g_prep_last_ms = steady_ms();
                 continue;
             }
-            // A compute's pipeline too, into the driver's cache (pipelines.bin): the executor makes compute pipelines on
-            // NvnSubmit at their first dispatch (a dispatch can't be skipped while one builds, as a draw is), and the
-            // stock Adreno driver took 1-2.3 s for some (the game froze that long mid-hunt). From the cache it takes
-            // milliseconds. At most two driver compiles at once (Turnip lost the device with more: Asterwake's notes).
-            // <data>/no_warmup_compute_pipelines: translations only, as before.
-            if (ok && stage.shader.stage == nvnshader::Stage::Compute && stage.module && !NVN_FLAG("no_warmup_compute_pipelines")) {
-                static std::mutex compile_mutex;
-                static std::condition_variable compile_cv;
-                static int compiling = 0;
-                {
-                    std::unique_lock lock(compile_mutex);
-                    compile_cv.wait(lock, [] { return compiling < 2; });
-                    compiling++;
-                }
-                nvn::prefetch_compute_pipeline(stage);
-                {
-                    std::lock_guard lock(compile_mutex);
-                    compiling--;
-                }
-                compile_cv.notify_one();
-                g_prep_last_ms = steady_ms();
-            }
             flight(index, 0);
             if (const nvn::VkContext* c = nvn::vk()) {
                 if (stage.module) vkDestroyShaderModule(c->device, stage.module, nullptr);

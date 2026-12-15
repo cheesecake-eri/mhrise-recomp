@@ -2500,6 +2500,7 @@ private:
     bool separate_tables_ = true;  // read_flags (<datos>/no_split_tables: un array, como antes): StageBindings::combined_textures
     std::atomic<uint64_t> prof_async_ns_{0};                // driver en los hilos (para pipelines.bin y el log)
     void async_loop();
+    void start_async_threads();
     std::vector<PipelineRecord> load_pipeline_records();
     // Registros de pipelines nuevas para <datos>/pipelines_estado.bin: se añaden desde otro hilo (save_pipeline_records).
     std::mutex records_mutex_;
@@ -7850,15 +7851,7 @@ VkPipeline Executor::pipeline(const cmd::Draw& d, VkRenderPass rp, Layout& l, ui
         job.inputs = inputs;
         job.layout = l.pipeline;
         job.rp = rp;
-        if (!async_started_) {
-            async_started_ = true;
-            // Pipeline worker threads (Settings → Performance, like Eden's): 2 by default; more build new effects' pipelines
-            // sooner on a phone with cores to spare, 1 keeps the heat down. Read once, at the first pipeline.
-            const int workers = NVN_FLAG("pipeline_threads_4") ? 4 : NVN_FLAG("pipeline_threads_3") ? 3
-                                : NVN_FLAG("pipeline_threads_1") ? 1 : 2;
-            NVN_LOG("pipelines: %d worker thread(s)\n", workers);
-            for (int k = 0; k < workers; k++) std::thread([this] { async_loop(); }).detach();  // viven lo que el proceso
-        }
+        start_async_threads();
         {
             std::lock_guard lock(async_mutex_);
             async_pending_.insert(h);
@@ -9939,6 +9932,57 @@ VkPipeline Executor::compute_pipeline(const ProgramStage& cs, Layout& l) {
         prof_warm_taken_++;
         return compute_pipelines_[h] = warm;
     }
+    // A new compute pipeline on the background threads too, as Asterwake does (DM_VK_CS_ASYNC) and Peanuts' "black at first":
+    // its dispatches are skipped until it's made (a frame or a few of a missing or frozen effect) instead of the game
+    // stopping while the driver compiles it (the stock Adreno driver: up to 2.3 s for one, mid-hunt). One already in
+    // pipelines_estado.bin, which the driver's cache should hold, is made here within the same per-frame budget as the
+    // graphics ones (kKnownBudgetUs). <data>/no_cs_async (live): every one here, as before.
+    bool known = false;
+    if (async_pipelines_ && !per_stage_keys_ && !stripped && (cs.cache_key.a | cs.cache_key.b) != 0 && !NVN_FLAG("no_cs_async")) {
+        bool retry = false;
+        {
+            std::lock_guard lock(async_mutex_);
+            if (auto it = async_ready_.find(h); it != async_ready_.end()) {
+                const VkPipeline ready = it->second;
+                async_ready_.erase(it);
+                pipelines_created_++;
+                last_pipeline_frame_ = frame_;
+                return compute_pipelines_[h] = ready;
+            }
+            if (async_pending_.count(h)) {
+                g_drop_stats.draws_skipped.fetch_add(1, std::memory_order_relaxed);
+                return VK_NULL_HANDLE;
+            }
+            retry = async_retry_.erase(h) != 0;  // (the thread couldn't: made here, as before)
+        }
+        if (!retry && !known_off_) {
+            if (known_frame_ != frame_) {
+                known_frame_ = frame_;
+                known_us_ = 0;
+            }
+            known = known_us_ < kKnownBudgetUs && pipeline_known(h);
+        }
+        if (!retry && !known) {
+            AsyncJob job;
+            job.h = h;
+            memset(&job.rec, 0, sizeof job.rec);
+            job.rec.kind = 1;
+            job.rec.key = key;
+            job.rec.base[S] = job.rec.module[S] = cs.cache_key;
+            job.layout = l.pipeline;
+            start_async_threads();
+            {
+                std::lock_guard lock(async_mutex_);
+                async_pending_.insert(h);
+                async_queue_.push_front(job);  // (ahead of the graphics ones: a skipped compute can hold back a whole pass)
+            }
+            hud::shader_queued();
+            async_cv_.notify_one();
+            g_drop_stats.pipelines_async.fetch_add(1, std::memory_order_relaxed);
+            g_drop_stats.draws_skipped.fetch_add(1, std::memory_order_relaxed);
+            return VK_NULL_HANDLE;
+        }
+    }
     VkPipeline p = VK_NULL_HANDLE;
     const auto created_at = std::chrono::steady_clock::now();
     const bool during_save = cache_reading_.load(std::memory_order_relaxed);
@@ -9952,8 +9996,19 @@ VkPipeline Executor::compute_pipeline(const ProgramStage& cs, Layout& l) {
     const uint64_t created_us =
         std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - created_at).count();
     prof_pipeline_us_ += created_us;
-    g_drop_stats.pipelines_live.fetch_add(1, std::memory_order_relaxed);
-    g_drop_stats.pipelines_live_ns.fetch_add(created_us * 1000, std::memory_order_relaxed);
+    if (known) {
+        known_us_ += created_us;
+        g_drop_stats.pipelines_known.fetch_add(1, std::memory_order_relaxed);
+        g_drop_stats.pipelines_known_ns.fetch_add(created_us * 1000, std::memory_order_relaxed);
+        if (created_us > kKnownSlowUs && ++known_slow_ >= 3) {
+            known_off_ = true;
+            NVN_LOG("recorded pipelines: 3 took as long as a compile (the last %llu ms; pipelines.bin without them?), "
+                    "back to the background threads for this session\n", static_cast<unsigned long long>(created_us / 1000));
+        }
+    } else {
+        g_drop_stats.pipelines_live.fetch_add(1, std::memory_order_relaxed);
+        g_drop_stats.pipelines_live_ns.fetch_add(created_us * 1000, std::memory_order_relaxed);
+    }
     if (during_save || cache_reading_.load(std::memory_order_relaxed)) note_pipeline_during_save(created_us);
     pipelines_created_++;
     last_pipeline_frame_ = frame_;
@@ -12495,6 +12550,17 @@ void Executor::prefetch_compute(const ProgramStage& cs) {
     warm_new_.fetch_add(1, std::memory_order_relaxed);  // lo nuevo del driver, a pipelines.bin
 }
 
+// Pipeline worker threads (Settings → Performance, like Eden's): 2 by default; more build new effects' pipelines sooner on a
+// phone with cores to spare, 1 keeps the heat down. Read once, at the first pipeline. (Executor thread only.)
+void Executor::start_async_threads() {
+    if (async_started_) return;
+    async_started_ = true;
+    const int workers = NVN_FLAG("pipeline_threads_4") ? 4 : NVN_FLAG("pipeline_threads_3") ? 3
+                        : NVN_FLAG("pipeline_threads_1") ? 1 : 2;
+    NVN_LOG("pipelines: %d worker thread(s)\n", workers);
+    for (int k = 0; k < workers; k++) std::thread([this] { async_loop(); }).detach();  // viven lo que el proceso
+}
+
 void Executor::async_loop() {
     pthread_setname_np(pthread_self(), "PipelinesAsync");
     setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 10);  // por debajo de los hilos del juego
@@ -12523,7 +12589,9 @@ void Executor::async_loop() {
         const auto t0 = std::chrono::steady_clock::now();
         if (ok) {
             std::shared_lock cache_lock(pipeline_cache_lock_);
-            r = make_graphics_pipeline(job.rec.key, modules, job.inputs, job.layout, job.rp, pipeline_cache_, p);
+            r = job.rec.kind == 1  // a compute's (compute_pipeline: its dispatches wait, skipped, as a draw's do)
+                    ? make_compute_pipeline(modules[static_cast<int>(Stage::Compute)], job.layout, pipeline_cache_, p)
+                    : make_graphics_pipeline(job.rec.key, modules, job.inputs, job.layout, job.rp, pipeline_cache_, p);
         }
         const uint64_t ns =
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
@@ -12532,8 +12600,8 @@ void Executor::async_loop() {
         if (ok && r != VK_SUCCESS) {
             static std::atomic<int> logged{0};
             if (logged++ < 16)
-                NVN_LOG("pipeline en segundo plano: vkCreateGraphicsPipelines %s (%d);%s\n", vk_result_name(r), static_cast<int>(r),
-                        attrib_formats(job.rec.key, job.inputs).c_str());
+                NVN_LOG("pipeline en segundo plano: %s %s (%d);%s\n", job.rec.kind == 1 ? "vkCreateComputePipelines" : "vkCreateGraphicsPipelines",
+                        vk_result_name(r), static_cast<int>(r), job.rec.kind == 1 ? "" : attrib_formats(job.rec.key, job.inputs).c_str());
             for (int s = 0; s < kStages; s++)
                 if (!translated[s].spirv.empty()) {
                     char name[64];  // (sin la huella del código aquí: la clave de la caché de SPIR-V)
