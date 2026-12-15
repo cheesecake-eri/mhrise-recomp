@@ -68,13 +68,15 @@ thread_local bool t_cache_only = false, t_cache_missed = false;
 // The shader warm-up's thread (warmup_loop): its translations aren't logged one by one
 thread_local bool t_warm = false;
 bool shader_banned(uint64_t print);  // (the warm-up's bans, below)
+void forget_verdicts_of_old_translator();
 
 // Cambia si cambia lo que entra en la clave de la caché (translation_key) o cómo se usa lo traducido.
 // 2: Options::optimize_stages (spirv-opt).
 // 3: butterflies by 1..3 in pixel shaders become quad swaps (tools/patches/eden-quad-butterfly.patch).
 // 4: Options::warp_barriers.
 // 5: those quad swaps also where the other subgroup operations are off (ARM's driver).
-constexpr uint32_t kKeyVersion = 5;
+// 6: tessellation control shaders always define gl_InvocationID (runtime/eden/README.md).
+constexpr uint32_t kKeyVersion = 6;
 
 // <datos>/spirv.bin: se empieza a leer con el primer programa del juego, bastante antes de su primer draw.
 // <datos>/no_spirv_cache al arrancar: sin fichero (y, en vivo, sin buscar ni guardar: se traduce todo como antes).
@@ -1220,11 +1222,6 @@ bool prep_holds() {
     return NVN_FLAG("shader_warmup_all") || NVN_FLAG("shader_warmup_fast") || !NVN_FLAG("shader_warmup_background");
 }
 
-// --- std::terminate in the log ---
-// An exception nothing catches ends the process through std::terminate, and libc++abi's own line goes to stderr, which is
-// the log's pipe: the process is gone before it reaches log.txt (a crash showed only "Aborted" in two ShaderWarmup
-// threads). This writes the exception's type and what() through stdout, as the crash handler does, then aborts as before.
-// libnnsdk has its own libc++abi (c++_static), so it's set here, when it's loaded.
 // Shaders the warm-up has banned (spirv_warm.bad: ended two sessions, or ran past the time limit): the game doesn't
 // translate them either (the draws that need them are skipped, once logged), since translating one is what hangs or
 // takes the process down. Read from the file the first time it's asked, added to as the warm-up bans more.
@@ -1233,7 +1230,39 @@ std::unordered_set<uint64_t> g_banned;
 bool g_banned_loaded = false;
 std::string banned_path();
 
+// The warm-up's verdicts (bans, suspects, the count of sessions it ended) are about one translator: a new one (another
+// NVN_TRADUCTOR_HUELLA or kKeyVersion, as spirv.bin goes by) may well get through what the old one couldn't (MH Rise: two
+// tessellation control shaders aborted the process in Sirit until gl_InvocationID was defined for them, and the shaders
+// in flight beside them were banned too). So they're cleared once when the translator changes; spirv_warm.translator
+// says which one they're about. (shader_bad keeps its copies.)
+void forget_verdicts_of_old_translator() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        const std::string dir = spirv_cache_dir(), path = dir + "/spirv_warm.translator";
+        char now[40];
+        snprintf(now, sizeof now, "%016llx %u", static_cast<unsigned long long>(NVN_TRADUCTOR_HUELLA), kKeyVersion);
+        char was[40] = {};
+        if (FILE* f = fopen(path.c_str(), "r")) {
+            if (!fgets(was, sizeof was, f)) was[0] = 0;
+            fclose(f);
+        }
+        if (char* nl = strchr(was, '\n')) *nl = 0;
+        if (!strcmp(was, now)) return;
+        const bool had = access((dir + "/spirv_warm.bad").c_str(), F_OK) == 0 ||
+                         access((dir + "/spirv_warm.suspect").c_str(), F_OK) == 0;
+        for (const char* name : {"/spirv_warm.bad", "/spirv_warm.suspect", "/spirv_warm.kills"}) unlink((dir + name).c_str());
+        const std::string temp = path + ".tmp";
+        if (FILE* f = fopen(temp.c_str(), "w")) {
+            fprintf(f, "%s\n", now);
+            fclose(f);
+            rename(temp.c_str(), path.c_str());
+        }
+        if (had) NVN_LOG("shader warm-up: a new shader translator, the old one's banned and suspect shaders are tried again\n");
+    });
+}
+
 bool shader_banned(uint64_t print) {
+    forget_verdicts_of_old_translator();
     std::lock_guard lock(g_banned_mutex);
     if (!g_banned_loaded) {
         g_banned_loaded = true;
@@ -1255,6 +1284,11 @@ void ban_shader(uint64_t print) {
     }
 }
 
+// --- std::terminate in the log ---
+// An exception nothing catches ends the process through std::terminate, and libc++abi's own line goes to stderr, which is
+// the log's pipe: the process is gone before it reaches log.txt (a crash showed only "Aborted" in two ShaderWarmup
+// threads). This writes the exception's type and what() through stdout, as the crash handler does, then aborts as before.
+// libnnsdk has its own libc++abi (c++_static), so it's set here, when it's loaded.
 [[noreturn]] void log_terminate() {
     char thread[32] = "?";
     pthread_getname_np(pthread_self(), thread, sizeof thread);
@@ -1315,6 +1349,7 @@ const bool g_terminate_logged = [] {
 std::mutex g_gate_mutex;
 std::condition_variable g_gate_cv;
 unsigned g_gate_active = 0, g_gate_heavy = 0, g_gate_solo = 0;
+unsigned g_gate_solo_waiting = 0;  // suspects waiting to run alone: nothing new starts meanwhile (or they'd never get their turn)
 constexpr uint32_t kHeavyCode = 64 * 1024;
 
 long map_count_limit() {
@@ -1387,20 +1422,26 @@ bool gate_enter(unsigned threads, bool heavy, bool solo, const std::atomic<bool>
     const bool gate = !NVN_FLAG("no_warmup_gate");
     if (!gate && !solo) {
         std::unique_lock lock(g_gate_mutex);
-        while (g_gate_solo && !stop.load()) g_gate_cv.wait_for(lock, std::chrono::milliseconds(500));
+        while ((g_gate_solo || g_gate_solo_waiting) && !stop.load()) g_gate_cv.wait_for(lock, std::chrono::milliseconds(500));
         if (stop.load()) return false;
         g_gate_active++;
         return true;
     }
     std::unique_lock lock(g_gate_mutex);
+    if (solo) g_gate_solo_waiting++;
     for (;;) {
-        if (stop.load()) return false;
+        if (stop.load()) {
+            if (solo) g_gate_solo_waiting--;
+            return false;
+        }
         const bool room = solo ? g_gate_active == 0
-                               : g_gate_solo == 0 && g_gate_active < gate_slots(threads, game_running()) &&
+                               : g_gate_solo == 0 && g_gate_solo_waiting == 0 &&
+                                     g_gate_active < gate_slots(threads, game_running()) &&
                                      (!heavy || g_gate_heavy == 0) && (g_gate_active == 0 || maps_ok());
         if (room) break;
         g_gate_cv.wait_for(lock, std::chrono::milliseconds(500));  // (memory and maps change without a notify)
     }
+    if (solo) g_gate_solo_waiting--;
     g_gate_active++;
     if (heavy) g_gate_heavy++;
     if (solo) g_gate_solo++;
@@ -1477,6 +1518,7 @@ void warmup_loop(std::string dir, bool holding) {
     // leave the same trace, and at most `threads` shaders are lost to it, which the game then translates itself) go on a list
     // (spirv_warm.bad) the warm-up skips from then on, so one bad shader can't end every attempt at the preparation.
     // spirv_warm.inflight holds one 8-byte slot per thread: the print it's on, 0 between shaders.
+    forget_verdicts_of_old_translator();
     const std::string bad_path = spirv_cache_dir() + "/spirv_warm.bad", flight_path = spirv_cache_dir() + "/spirv_warm.inflight";
     std::unordered_set<uint64_t> bad;
     if (FILE* f = fopen(bad_path.c_str(), "rb")) {
@@ -1625,7 +1667,7 @@ void warmup_loop(std::string dir, bool holding) {
         std::atomic<int64_t> since{0};
         std::atomic<bool> abandoned{false};
         bool heavy = false, solo = false;
-        int64_t said = 0;
+        std::atomic<int64_t> said{0};  // (the watchdog's last "still translating" line, by time taken)
     };
     std::array<Running, 16> running;
     auto work = [&](unsigned index) {
@@ -1738,6 +1780,7 @@ void warmup_loop(std::string dir, bool holding) {
             stage.code = reinterpret_cast<uint64_t>(code.data());
             stage.control = control.data();
             set_stage_constants(stage);
+            me.since = steady_ms();  // (the watchdog times the translation, not the waits for memory before it)
             bool ok = false, out_of_memory = false;
             // Out of memory partway (spirv-opt on a big compute takes hundreds of MB): not the shader's fault, so the same
             // one again once there's room, up to 3 times; and it isn't written to spirv_warm.done unless it was built, so a
@@ -1764,6 +1807,8 @@ void warmup_loop(std::string dir, bool holding) {
                 stage.stripped_module = VK_NULL_HANDLE;
                 std::this_thread::sleep_for(std::chrono::seconds(3 + 3 * attempt));
                 while (available_mb() < 1024 && !stop.load()) std::this_thread::sleep_for(std::chrono::seconds(2));
+                me.since = steady_ms();
+                me.said = 0;
             }
             me.shader = nullptr;
             if (me.abandoned.load()) {  // past the time limit: the watchdog banned it and counted it; nothing more here
@@ -1860,7 +1905,7 @@ void warmup_loop(std::string dir, bool holding) {
                     NVN_LOG("shader warm-up: %016llx (stage %d, %u bytes) still translating after %lld s: banned (the game "
                             "skips its draws), its code in <data>/shader_bad\n", static_cast<unsigned long long>(sh->print),
                             static_cast<int>(sh->stage), static_cast<unsigned>(sh->size), static_cast<long long>(took / 1000));
-                } else if (took >= 30'000 && took - r.said >= 30'000) {
+                } else if (took >= 30'000 && took - r.said.load() >= 30'000) {
                     r.said = took;
                     NVN_LOG("shader warm-up: %016llx (stage %d, %u bytes) still translating, %lld s\n",
                             static_cast<unsigned long long>(sh->print), static_cast<int>(sh->stage),
