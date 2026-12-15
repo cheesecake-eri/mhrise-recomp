@@ -20,12 +20,15 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include <cxxabi.h>
+#include <exception>
 
 #include "nnsdk/ini.h"
 #include "nnsdk/nvn/commands.h"
@@ -1206,6 +1209,153 @@ bool prep_holds() {
     return NVN_FLAG("shader_warmup_all") || NVN_FLAG("shader_warmup_fast") || !NVN_FLAG("shader_warmup_background");
 }
 
+// --- std::terminate in the log ---
+// An exception nothing catches ends the process through std::terminate, and libc++abi's own line goes to stderr, which is
+// the log's pipe: the process is gone before it reaches log.txt (a crash showed only "Aborted" in two ShaderWarmup
+// threads). This writes the exception's type and what() through stdout, as the crash handler does, then aborts as before.
+// libnnsdk has its own libc++abi (c++_static), so it's set here, when it's loaded.
+[[noreturn]] void log_terminate() {
+    char thread[32] = "?";
+    pthread_getname_np(pthread_self(), thread, sizeof thread);
+    const char* type = "no exception";
+    char what[256] = "";
+    int status = -1;
+    char* demangled = nullptr;
+    if (const std::type_info* t = abi::__cxa_current_exception_type()) {
+        demangled = abi::__cxa_demangle(t->name(), nullptr, nullptr, &status);
+        type = status == 0 && demangled ? demangled : t->name();
+        try {
+            throw;
+        } catch (const std::exception& e) {
+            snprintf(what, sizeof what, ": %s", e.what());
+        } catch (...) {
+        }
+    }
+    printf("\n=== std::terminate en '%s': %s%s\n", thread, type, what);
+    fflush(stdout);
+    abort();
+}
+const bool g_terminate_logged = [] {
+    std::set_terminate(log_terminate);
+    return true;
+}();
+
+// --- The warm-up's gate (after Asterwake's vka_psogate.h) ---
+// How many warm-up threads translate at once, decided before each shader instead of by the thread count alone. A
+// translation through spirv-opt takes hundreds of MB (the 100000-word skinning computes most), and the driver's compiler
+// thousands of memory maps; six threads on the biggest computes at once (they come first: biggest first) is where the
+// warm-up stalled for three minutes and then two ShaderWarmup threads aborted together, the moment the game was let go
+// and began loading (Adreno 730, 12 GB). So:
+//  - slots by the phone's RAM and free memory, as Peanuts Native's shader build counts them (gate_slots);
+//  - slots by memory maps: none past 75 % of vm.max_map_count (only the one that's running finishes);
+//  - a heavy shader (a compute of 64 KB of code or more) only while no other heavy one is running;
+//  - once the game is let go (or never held), one at a time: the game's own loading comes first.
+// <data>/no_warmup_gate (live): the thread count only, as before.
+std::mutex g_gate_mutex;
+std::condition_variable g_gate_cv;
+unsigned g_gate_active = 0, g_gate_heavy = 0, g_gate_solo = 0;
+constexpr uint32_t kHeavyCode = 64 * 1024;
+
+long map_count_limit() {
+    static const long limit = [] {
+        long v = 65530;
+        if (FILE* f = fopen("/proc/sys/vm/max_map_count", "r")) {
+            if (fscanf(f, "%ld", &v) != 1 || v <= 0) v = 65530;
+            fclose(f);
+        }
+        return v;
+    }();
+    return limit;
+}
+
+// The process's memory maps (lines of /proc/self/maps), read at most every 2 s: 30 000 lines take ~20 ms to count
+long map_count() {
+    static std::mutex m;
+    static int64_t at = 0;
+    static long count = 0;
+    std::lock_guard lock(m);
+    const int64_t now = steady_ms();
+    if (at && now - at < 2000) return count;
+    at = now;
+    long n = 0;
+    if (FILE* f = fopen("/proc/self/maps", "r")) {
+        char buf[1 << 15];
+        size_t got;
+        while ((got = fread(buf, 1, sizeof buf, f)) > 0) n += std::count(buf, buf + got, '\n');
+        fclose(f);
+    }
+    count = n;
+    return count;
+}
+
+// Peanuts Native's numbers (BuildMemory.plan, its shader build's translator calls at once): by the phone's RAM 4 at
+// 14 GB or more, 3 at 10 GB, 2 at 6.5 GB, else 1; at most 2 under 2.5 GB free and 1 under 1.5 GB; and halved for each
+// earlier session the warm-up didn't see to its end (g_warm_kills, up to 3 halvings), back to full once one finishes.
+std::atomic<int> g_warm_kills{0};
+
+long total_mb() {
+    static const long total = [] {
+        long kb = -1;
+        if (FILE* f = fopen("/proc/meminfo", "r")) {
+            char line[128];
+            while (fgets(line, sizeof line, f))
+                if (sscanf(line, "MemTotal: %ld kB", &kb) == 1) break;
+            fclose(f);
+        }
+        return kb < 0 ? 0L : kb / 1024;
+    }();
+    return total;
+}
+
+unsigned gate_slots(unsigned threads, bool game_running) {
+    if (game_running) return 1;
+    const long total = total_mb(), mem = available_mb();
+    unsigned slots = total <= 0 ? 4 : total >= 14000 ? 4 : total >= 10000 ? 3 : total >= 6500 ? 2 : 1;
+    if (mem < 1500) slots = 1;
+    else if (mem < 2500) slots = std::min(slots, 2u);
+    for (int k = std::min(g_warm_kills.load(), 3); k > 0; k--) slots = std::max(1u, slots / 2);
+    return std::clamp(slots, 1u, std::max(threads, 1u));
+}
+
+bool maps_ok() { return map_count() < map_count_limit() * 3 / 4; }
+
+// Waits for a slot; false if stop was set meanwhile. Holds nothing on return false.
+// solo: a suspect (one that was in flight when a session ended): it runs with nothing else, so if it brings the process
+// down again the trace points at it alone. Solo is kept even with <data>/no_warmup_gate.
+bool gate_enter(unsigned threads, bool heavy, bool solo, const std::atomic<bool>& stop, const std::function<bool()>& game_running) {
+    const bool gate = !NVN_FLAG("no_warmup_gate");
+    if (!gate && !solo) {
+        std::unique_lock lock(g_gate_mutex);
+        while (g_gate_solo && !stop.load()) g_gate_cv.wait_for(lock, std::chrono::milliseconds(500));
+        if (stop.load()) return false;
+        g_gate_active++;
+        return true;
+    }
+    std::unique_lock lock(g_gate_mutex);
+    for (;;) {
+        if (stop.load()) return false;
+        const bool room = solo ? g_gate_active == 0
+                               : g_gate_solo == 0 && g_gate_active < gate_slots(threads, game_running()) &&
+                                     (!heavy || g_gate_heavy == 0) && (g_gate_active == 0 || maps_ok());
+        if (room) break;
+        g_gate_cv.wait_for(lock, std::chrono::milliseconds(500));  // (memory and maps change without a notify)
+    }
+    g_gate_active++;
+    if (heavy) g_gate_heavy++;
+    if (solo) g_gate_solo++;
+    return true;
+}
+
+void gate_leave(bool heavy, bool solo) {
+    {
+        std::lock_guard lock(g_gate_mutex);
+        if (g_gate_active) g_gate_active--;
+        if (heavy && g_gate_heavy) g_gate_heavy--;
+        if (solo && g_gate_solo) g_gate_solo--;
+    }
+    g_gate_cv.notify_all();
+}
+
 void warmup_loop(std::string dir, bool holding) {
     pthread_setname_np(pthread_self(), "ShaderWarmup");
     // Settings → Shader preparation: Complete (the default, what's left when none of the others is picked) is Fast and every
@@ -1273,27 +1423,107 @@ void warmup_loop(std::string dir, bool holding) {
         while (fread(&p, 8, 1, f) == 1) bad.insert(p);
         fclose(f);
     }
+    // A shader in flight when the session ended is not proof against it: a player closing the app during the warm-up,
+    // or the whole process running out of memory (six threads on the biggest computes), leaves the same trace, and the
+    // old rule put every one of them on the bad list for good (the game then translated them mid-play). Now the first
+    // time it's a suspect (spirv_warm.suspect): it goes first, alone (no other translation at the same time), at the
+    // start, with all the memory free. Built: it's cleared. In flight again at the end of that session: then it's the
+    // shader, it goes on the bad list, and its control section and code are copied to <data>/shader_bad/<print>.bin for a
+    // look at the translator. <data>/no_warmup_suspects: the old rule (bad at once).
+    const std::string suspect_path = spirv_cache_dir() + "/spirv_warm.suspect";
+    std::unordered_set<uint64_t> suspects;
+    if (FILE* f = fopen(suspect_path.c_str(), "rb")) {
+        uint64_t p;
+        while (fread(&p, 8, 1, f) == 1)
+            if (!done.count(p) && !bad.count(p)) suspects.insert(p);
+        fclose(f);
+    }
+    const std::string kills_path = spirv_cache_dir() + "/spirv_warm.kills";
+    {
+        int kills = 0;
+        if (FILE* f = fopen(kills_path.c_str(), "r")) {
+            if (fscanf(f, "%d", &kills) != 1) kills = 0;
+            fclose(f);
+        }
+        g_warm_kills = std::clamp(kills, 0, 3);
+    }
+    auto save_kills = [&kills_path](int kills) {
+        if (FILE* f = fopen(kills_path.c_str(), "w")) {
+            fprintf(f, "%d\n", kills);
+            fclose(f);
+        }
+    };
     if (FILE* f = fopen(flight_path.c_str(), "rb")) {
         uint64_t p;
-        std::vector<uint64_t> suspects;
-        while (fread(&p, 8, 1, f) == 1)
-            if (p && !done.count(p) && bad.insert(p).second) suspects.push_back(p);
+        std::vector<uint64_t> now_bad, now_suspect;
+        while (fread(&p, 8, 1, f) == 1) {
+            if (!p || done.count(p) || bad.count(p)) continue;
+            if (suspects.count(p) || NVN_FLAG("no_warmup_suspects")) {
+                bad.insert(p);
+                suspects.erase(p);
+                now_bad.push_back(p);
+            } else if (suspects.insert(p).second) {
+                now_suspect.push_back(p);
+            }
+        }
         fclose(f);
-        if (!suspects.empty()) {
+        auto list = [](const std::vector<uint64_t>& v) {
+            std::string out;
+            char b[24];
+            for (uint64_t p : v) {
+                snprintf(b, sizeof b, " %016llx", static_cast<unsigned long long>(p));
+                out += b;
+            }
+            return out;
+        };
+        if (!now_bad.empty()) {
             if (FILE* out = fopen(bad_path.c_str(), "ab")) {
-                fwrite(suspects.data(), 8, suspects.size(), out);
+                fwrite(now_bad.data(), 8, now_bad.size(), out);
                 fclose(out);
             }
-            std::string list;
-            char b[24];
-            for (uint64_t p : suspects) {
-                snprintf(b, sizeof b, " %016llx", static_cast<unsigned long long>(p));
-                list += b;
-            }
-            NVN_LOG("shader warm-up: %zu shaders were being translated when the last session ended, skipped from now on:%s\n",
-                    suspects.size(), list.c_str());
+            NVN_LOG("shader warm-up: %zu shaders ended a session twice while being translated, skipped from now on "
+                    "(their code in <data>/shader_bad):%s\n", now_bad.size(), list(now_bad).c_str());
+            const std::string bad_dir = dir + "/shader_bad";
+            mkdir(bad_dir.c_str(), 0755);
+            for (uint64_t print : now_bad)
+                for (const PackShader& s : all) {
+                    if (s.print != print) continue;
+                    FILE* pack = fopen(paths[s.file].c_str(), "rb");
+                    if (!pack) break;
+                    std::vector<uint8_t> bytes(kPackControl + s.size);
+                    const bool read = fseeko(pack, static_cast<off_t>(s.offset), SEEK_SET) == 0 &&
+                                      fread(bytes.data(), bytes.size(), 1, pack) == 1;
+                    fclose(pack);
+                    char name[48];
+                    snprintf(name, sizeof name, "/%016llx.bin", static_cast<unsigned long long>(print));
+                    if (read)
+                        if (FILE* out = fopen((bad_dir + name).c_str(), "wb")) {
+                            fwrite(bytes.data(), bytes.size(), 1, out);
+                            fclose(out);
+                        }
+                    break;
+                }
+        }
+        if (!now_suspect.empty())
+            NVN_LOG("shader warm-up: %zu shaders were being translated when the last session ended: tried again first, "
+                    "each alone:%s\n", now_suspect.size(), list(now_suspect).c_str());
+        if (!now_bad.empty() || !now_suspect.empty()) {
+            g_warm_kills = std::min(g_warm_kills.load() + 1, 3);
+            save_kills(g_warm_kills.load());
+            NVN_LOG("shader warm-up: the last session ended during it (%d time%s in a row): fewer translations at once\n",
+                    g_warm_kills.load(), g_warm_kills.load() == 1 ? "" : "s");
         }
     }
+    auto save_suspects = [&suspect_path](const std::unordered_set<uint64_t>& set) {
+        const std::string temp = suspect_path + ".tmp";
+        if (FILE* out = fopen(temp.c_str(), "wb")) {
+            for (uint64_t p : set) fwrite(&p, 8, 1, out);
+            fclose(out);
+            rename(temp.c_str(), suspect_path.c_str());
+        }
+    };
+    save_suspects(suspects);
+    std::mutex suspects_mutex;
     const int flight_fd = open(flight_path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     auto flight = [flight_fd](unsigned index, uint64_t print) {
         if (flight_fd >= 0 && index < 16) (void)!pwrite(flight_fd, &print, 8, static_cast<off_t>(index) * 8);
@@ -1305,10 +1535,16 @@ void warmup_loop(std::string dir, bool holding) {
         const bool wanted = s.stage == 5 ? (everything || s.size >= kWarmMin) : (everything || s.file == 0);
         if (wanted) todo.push_back(s);
     }
+    // (a suspect is wanted whatever the mode: it was in the list before)
+    for (const PackShader& s : all)
+        if (suspects.count(s.print) && std::none_of(todo.begin(), todo.end(), [&](const PackShader& t) { return t.print == s.print; }))
+            todo.push_back(s);
     if (todo.empty()) return;
-    // The computes first (the costly ones, spirv-opt), the biggest first; then the graphics stages in the pack's order
-    // (the order the game first used them in)
-    std::stable_sort(todo.begin(), todo.end(), [](const PackShader& a, const PackShader& b) {
+    // The suspects first (each alone, see above); then the computes (the costly ones, spirv-opt), the biggest first; then
+    // the graphics stages in the pack's order (the order the game first used them in)
+    std::stable_sort(todo.begin(), todo.end(), [&suspects](const PackShader& a, const PackShader& b) {
+        const bool sa = suspects.count(a.print), sb = suspects.count(b.print);
+        if (sa != sb) return sa;
         if ((a.stage == 5) != (b.stage == 5)) return a.stage == 5;
         return a.stage == 5 && a.size > b.size;
     });
@@ -1375,29 +1611,92 @@ void warmup_loop(std::string dir, bool holding) {
                             static_cast<unsigned long long>(stats.file_bytes >> 20), finished.load(), todo.size());
                 break;
             }
+            const bool heavy = s.stage == 5 && s.size >= kHeavyCode;
+            bool solo;
+            {
+                std::lock_guard lock(suspects_mutex);
+                solo = suspects.count(s.print) != 0;
+            }
+            if (!gate_enter(threads, heavy, solo, stop, [&] { return lowered || !holding || hold_released(); })) break;
+            struct GateLeave {
+                bool heavy, solo;
+                ~GateLeave() { gate_leave(heavy, solo); }
+            } gate_leave_on_exit{heavy, solo};
             flight(index, s.print);
-            code.assign(s.size + 0x1000, 0);  // (and the 4 KB past the end a snapshot of the game's memory has)
+            // (and the 4 KB past the end a snapshot of the game's memory has). With no memory for it right now: wait for
+            // memory and try the same shader again, up to 5 times over ~30 s. Only then is it left out of spirv_warm.done,
+            // so the next start's warm-up does it, and the game translates it itself if it needs it first.
+            bool have_code = false;
+            for (int attempt = 0; attempt < 5 && !have_code && !stop.load(); attempt++) {
+                try {
+                    code.assign(s.size + 0x1000, 0);
+                    have_code = true;
+                } catch (...) {
+                    code.clear();
+                    code.shrink_to_fit();
+                    std::this_thread::sleep_for(std::chrono::seconds(2 + 2 * attempt));
+                }
+            }
+            if (!have_code) {
+                NVN_LOG("shader warm-up: %016llx: no memory for it after 5 tries, left for the next start\n",
+                        static_cast<unsigned long long>(s.print));
+                flight(index, 0);
+                finished.fetch_add(1);
+                g_prep_last_ms = steady_ms();
+                continue;
+            }
             FILE* pack = packs[s.file];
             if (!pack || fseeko(pack, static_cast<off_t>(s.offset), SEEK_SET) != 0 ||
                 fread(control.data(), kPackControl, 1, pack) != 1 || (s.size && fread(code.data(), s.size, 1, pack) != 1))
             {  // (a file changed under it: that shader is left for another time)
+                flight(index, 0);
                 failed++;
                 finished.fetch_add(1);
+                g_prep_last_ms = steady_ms();
                 continue;
             }
             nvn::ProgramStage stage;
             stage.code = reinterpret_cast<uint64_t>(code.data());
             stage.control = control.data();
             set_stage_constants(stage);
-            bool ok = false;
-            try {
-                ok = translate_stage(stage, ~0ull, 0, code.size()) && stage.print == s.print;
-            } catch (const std::exception& e) {
-                NVN_LOG("shader warm-up: %016llx (stage %d, %u bytes) threw: %s\n", static_cast<unsigned long long>(s.print),
-                        static_cast<int>(s.stage), static_cast<unsigned>(s.size), e.what());
-            } catch (...) {
-                NVN_LOG("shader warm-up: %016llx (stage %d, %u bytes) threw something\n", static_cast<unsigned long long>(s.print),
-                        static_cast<int>(s.stage), static_cast<unsigned>(s.size));
+            bool ok = false, out_of_memory = false;
+            // Out of memory partway (spirv-opt on a big compute takes hundreds of MB): not the shader's fault, so the same
+            // one again once there's room, up to 3 times; and it isn't written to spirv_warm.done unless it was built, so a
+            // later start does it. A shader that can't be translated (the translator threw anything else) is done with.
+            for (int attempt = 0; attempt < 3; attempt++) {
+                out_of_memory = false;
+                try {
+                    ok = translate_stage(stage, ~0ull, 0, code.size()) && stage.print == s.print;
+                } catch (const std::bad_alloc&) {
+                    out_of_memory = true;
+                } catch (const std::exception& e) {
+                    NVN_LOG("shader warm-up: %016llx (stage %d, %u bytes) threw: %s\n", static_cast<unsigned long long>(s.print),
+                            static_cast<int>(s.stage), static_cast<unsigned>(s.size), e.what());
+                } catch (...) {
+                    NVN_LOG("shader warm-up: %016llx (stage %d, %u bytes) threw something\n",
+                            static_cast<unsigned long long>(s.print), static_cast<int>(s.stage), static_cast<unsigned>(s.size));
+                }
+                if (!out_of_memory || stop.load()) break;
+                if (const nvn::VkContext* c = nvn::vk()) {
+                    if (stage.module) vkDestroyShaderModule(c->device, stage.module, nullptr);
+                    if (stage.stripped_module) vkDestroyShaderModule(c->device, stage.stripped_module, nullptr);
+                }
+                stage.module = VK_NULL_HANDLE;
+                stage.stripped_module = VK_NULL_HANDLE;
+                std::this_thread::sleep_for(std::chrono::seconds(3 + 3 * attempt));
+                while (available_mb() < 1024 && !stop.load()) std::this_thread::sleep_for(std::chrono::seconds(2));
+            }
+            if (out_of_memory) {
+                if (const nvn::VkContext* c = nvn::vk()) {
+                    if (stage.module) vkDestroyShaderModule(c->device, stage.module, nullptr);
+                    if (stage.stripped_module) vkDestroyShaderModule(c->device, stage.stripped_module, nullptr);
+                }
+                NVN_LOG("shader warm-up: %016llx: out of memory 3 times, left for the next start\n",
+                        static_cast<unsigned long long>(s.print));
+                flight(index, 0);
+                finished.fetch_add(1);
+                g_prep_last_ms = steady_ms();
+                continue;
             }
             flight(index, 0);
             if (const nvn::VkContext* c = nvn::vk()) {
@@ -1405,7 +1704,15 @@ void warmup_loop(std::string dir, bool holding) {
                 if (stage.stripped_module) vkDestroyShaderModule(c->device, stage.stripped_module, nullptr);
             }
             if (!ok) failed++;
+            if (solo) {  // (built, or refused by the translator in the ordinary way: not the shader that ended a session)
+                std::lock_guard lock(suspects_mutex);
+                suspects.erase(s.print);
+                save_suspects(suspects);
+                NVN_LOG("shader warm-up: %016llx, tried alone: %s, no longer a suspect\n", static_cast<unsigned long long>(s.print),
+                        ok ? "built" : "refused by the translator");
+            }
             const size_t n = finished.fetch_add(1) + 1;
+            g_prep_last_ms = steady_ms();  // (the hold's three minutes count from the last shader done, not the last 25)
             {
                 std::lock_guard lock(done_mutex);
                 if (done_file) {
@@ -1424,13 +1731,33 @@ void warmup_loop(std::string dir, bool holding) {
         for (FILE* f : packs)
             if (f) fclose(f);
     };
+    // A worker that lets an exception out ends the process (std::terminate): it logs it and stops instead; the rest go on
+    auto guarded = [&](unsigned index) {
+        try {
+            work(index);
+        } catch (const std::exception& e) {
+            NVN_LOG("shader warm-up: thread %u stopped: %s\n", index, e.what());
+        } catch (...) {
+            NVN_LOG("shader warm-up: thread %u stopped by an exception\n", index);
+        }
+    };
     std::vector<std::thread> helpers;
-    for (unsigned i = 1; i < threads; i++) helpers.emplace_back(work, i);
-    work(0);
+    for (unsigned i = 1; i < threads; i++) {
+        try {
+            helpers.emplace_back(guarded, i);
+        } catch (...) {  // (no thread to be had: fewer of them)
+            break;
+        }
+    }
+    guarded(0);
     for (std::thread& t : helpers) t.join();
     if (done_file) fclose(done_file);
     if (flight_fd >= 0) close(flight_fd);
     write_prep(finished.load(), todo.size());
+    if (!stop.load() && finished.load() == todo.size() && g_warm_kills.load()) {
+        g_warm_kills = 0;
+        save_kills(0);
+    }
     NVN_LOG("shader warm-up: finished, %zu of %zu in %.0f s\n", finished.load(), todo.size(),
             std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
 }
@@ -1456,7 +1783,7 @@ void start_warmup() {
         if (g_hold_released) break;
         if (prep_skipped()) break;
         if (steady_ms() - g_prep_last_ms.load() > 180000) {
-            NVN_LOG("shader preparation: nothing finished for 3 minutes, the game goes on\n");
+            NVN_LOG("shader preparation: no shader finished for 3 minutes, the game goes on\n");
             break;
         }
     }

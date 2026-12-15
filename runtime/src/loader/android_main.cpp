@@ -1102,6 +1102,8 @@ void android_main(android_app* app) {
     setenv("NIER_TRAZA_LIGERA", "1", 1);
     setenv("NIER_SONDA_MEMORIA", "", 1);  // DEPURACIÓN: "1": mide los límites del driver al arrancar  // DEPURACIÓN: trazas sin volcar render targets ni shaders
     std::string log = g_data + "/log.txt";
+    // The last run's log stays as log_prev.txt: after a crash, opening the game again no longer wipes the one that shows it
+    rename(log.c_str(), (g_data + "/log_prev.txt").c_str());
     if (freopen(log.c_str(), "w", stdout)) {
         // Por bloques: línea a línea, cada printf era una escritura en la SD. <datos>/verbose_log o <datos>/log_lines: línea
         // a línea (para leerlo en vivo, y lo último no se pierde si el proceso se cae).
