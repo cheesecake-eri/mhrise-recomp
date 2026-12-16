@@ -13,10 +13,13 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 // The mods folder, as Eden lays out a game's add-ons: <data>/mods/<name>/romfs/... (files that replace the game's,
 // fs.cpp) and <data>/mods/<name>/cheats/<build id>.txt (Atmosphere cheats, cheats.cpp). A folder whose name starts with
@@ -251,6 +254,38 @@ final class ModFiles {
         }
     }
 
+    // REFramework plugins the port does the work of itself: Quest Loader (quest_loader.cpp; quest icon mappings too) and
+    // FirstNatives (it lets the PC game read a mod's new files from loose natives folders; here they're packed into the
+    // patch .pak instead)
+    static final Set<String> BUILT_IN_PLUGINS = new HashSet<>(Arrays.asList("risequestloader.dll", "firstnatives.dll"));
+
+    static boolean onlyBuiltInPlugins(Collection<String> names) {
+        boolean any = false;
+        for (String n : names) {
+            String l = n.toLowerCase(Locale.ROOT);
+            if (!l.endsWith(".dll")) continue;
+            any = true;
+            if (!BUILT_IN_PLUGINS.contains(l.substring(l.lastIndexOf('/') + 1))) return false;
+        }
+        return any;
+    }
+
+    // The REFramework plugins (.dll) a mod brings, said in what the import tells: the built-in ones are done by the port,
+    // the others (Windows code) are left out
+    static String pluginNote(Collection<String> names) {
+        List<String> builtIn = new ArrayList<>(), other = new ArrayList<>();
+        for (String n : names) {
+            String l = n.toLowerCase(Locale.ROOT);
+            if (!l.endsWith(".dll")) continue;
+            String base = n.substring(n.lastIndexOf('/') + 1);
+            (BUILT_IN_PLUGINS.contains(base.toLowerCase(Locale.ROOT)) ? builtIn : other).add(base);
+        }
+        String note = "";
+        if (!builtIn.isEmpty()) note += " (" + String.join(", ", builtIn) + ": built into the port)";
+        if (!other.isEmpty()) note += " (" + String.join(", ", other) + " left out: Windows plugins can't run here)";
+        return note;
+    }
+
     static volatile File lastImported;  // (what the last import made: GameActivity says whether it needs a restart)
 
     static String installUnpacked(Map<String, File> files, String filename, File data, File work, String kind)
@@ -339,6 +374,7 @@ final class ModFiles {
             description += (description.isEmpty() ? "" : ", ") + scripts + " Lua/data files";
         }
         if (quests > 0) description += (description.isEmpty() ? "" : ", ") + quests + " quest files";
+        description += pluginNote(files.keySet());
         Files.move(staged.toPath(), dest.toPath());
         return "\"" + dest.getName() + "\": " + description;
     }
@@ -447,6 +483,9 @@ final class ModFiles {
             if (pak) throw new IOException("a .pak next to other mod folders. Add the .pak mod and the rest separately");
             if (questLoader) throw new IOException("Quest Loader, which the port has built in: add the quest mods themselves "
                     + "in Mods & cheats → Custom quests");
+            if (plugin && onlyBuiltInPlugins(files.keySet()))
+                throw new IOException("FirstNatives, which the port doesn't need: the files a mod adds go into the game's "
+                        + "patch .pak when the mod is added, where the game finds them. Add the mods themselves");
             if (json) throw new IOException("no mod folders, only .json files. Quests? Add them in Mods & cheats → Custom quests");
             if (plugin) throw new IOException("a REFramework plugin (.dll): Windows code, which can't run on Android");
             throw new IOException("No natives/STM, romfs, exefs, cheats or natives folder");

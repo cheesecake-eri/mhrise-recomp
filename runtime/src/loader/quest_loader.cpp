@@ -6,7 +6,8 @@
 // The files: reframework/quests/*.json, as Quest Loader reads them, and reframework/data/quests/*.json, where newer
 // monster mods ship theirs. A mod folder's reframework counts like the app's own. And the quest packs the menu adds
 // (Mods → Custom quests): <data>/quests/<pack>/*.json with their spawns in spawn/stage. A pack whose folder starts
-// with '#' is off, and so is a single quest renamed to .json.off.
+// with '#' is off, and so is a single quest renamed to .json.off. Also data/quest_icon_mappings.json, the icons newer
+// builds of the plugin give monsters that mods add.
 
 #include "loader/quest_loader.h"
 
@@ -31,7 +32,7 @@ namespace mod_lua {
 namespace {
 
 constexpr char kScript[] = R"lua(
-local quest_files, spawn_files, language, reread, export_dir, show_ui = ...
+local quest_files, spawn_files, language, reread, export_dir, show_ui, icon_files = ...
 
 -- QuestText values getQuestTextCore is asked for, and the quest file's names for them
 local TEXT_FIELDS = {[0] = "Name", [1] = "Client", [2] = "Description", [3] = "Target", [4] = "Fail"}
@@ -521,10 +522,90 @@ local function install_hooks()
     end)
 end
 
+-- Quest icon mappings (reframework/data/quest_icon_mappings.json, as newer builds of Quest Loader read them for monster
+-- mods that add a monster): [{"EnemyType": 356, "Frame": 356, "ReferenceFrame": 33}, ...]. A new monster's boss icon
+-- is Frame (getBossEnemyIconFrame answers it for EnemyType), and a quest's icon list entry Frame is drawn as the game
+-- draws ReferenceFrame (a monster it knows) but answers Frame, as the PC plugin's two hooks do.
+local icon_by_enemy, icon_by_frame, icon_count = {}, {}, 0
+local function read_icons()
+    for _, f in ipairs(icon_files or {}) do
+        local ok, list = pcall(json.load_string, f.text)
+        if not ok or type(list) ~= "table" or (#list == 0 and next(list) ~= nil) then
+            log.info("[QuestLoader] Icon mappings must be an array: " .. f.path)
+        else
+            for _, m in ipairs(list) do
+                local enemy, frame, reference = m.EnemyType, m.Frame, m.ReferenceFrame
+                if math.type(enemy) ~= "integer" or math.type(frame) ~= "integer" or math.type(reference) ~= "integer" then
+                    log.info("[QuestLoader] Invalid icon mapping in " .. f.path)
+                elseif icon_by_enemy[enemy] or icon_by_frame[frame] then
+                    log.info(string.format("[QuestLoader] Duplicate enemy or icon frame (%d, %d) in %s", enemy, frame, f.path))
+                else
+                    local entry = {enemy = enemy, frame = frame, reference = reference}
+                    icon_by_enemy[enemy], icon_by_frame[frame] = entry, entry
+                    icon_count = icon_count + 1
+                end
+            end
+        end
+    end
+end
+
+local function install_icon_hooks()
+    if icon_count == 0 then return end
+    local icon = sdk.find_type_definition("snow.gui.SnowGuiCommonUtility.Icon")
+    if not icon then missing[#missing + 1] = "icon mappings (no Icon type)"; return end
+    -- The order icon's method: the one of that name answering a System.Single (Quest Loader's own test)
+    local order
+    for _, m in ipairs(icon:get_methods()) do
+        if m:get_name() == "getEnemyIconFrameForQuestOrder" then
+            local ok, rt = pcall(function() return m:get_return_type():get_full_name() end)
+            if ok and rt == "System.Single" then
+                if order then order = false; break end
+                order = m
+            end
+        end
+    end
+    local boss = icon:get_method("getBossEnemyIconFrame(snow.enemy.EnemyDef.EmTypes, System.Boolean)")
+    if not boss or not order then
+        missing[#missing + 1] = order == false and "icon mappings (ambiguous quest icon method)"
+            or "icon mappings (required icon methods missing)"
+        return
+    end
+    local ok, err = pcall(function()
+        sdk.hook(boss, function(args)
+            local m = icon_by_enemy[int32(args[2])]
+            if m then
+                store().icon_boss = m.frame
+                return sdk.PreHookResult.SKIP_ORIGINAL
+            end
+            store().icon_boss = nil
+        end, function(retval)
+            local frame = store().icon_boss
+            if frame then store().icon_boss = nil; return sdk.to_ptr(frame) end
+            return retval
+        end)
+        sdk.hook(order, function(args)
+            local m = icon_by_frame[int32(args[2])]
+            store().icon_order = m and m.frame or nil
+            if m then args[2] = sdk.to_ptr(m.reference) end
+        end, function(retval)
+            local frame = store().icon_order
+            if frame then store().icon_order = nil; return sdk.float_to_ptr(frame) end
+            return retval
+        end)
+    end)
+    if ok then
+        hooked = hooked + 2
+        log.info(string.format("[QuestLoader] Native icon mappings active: %d", icon_count))
+    else
+        missing[#missing + 1] = "icon mappings (" .. tostring(err) .. ")"
+    end
+end
+
 local function summary()
     local on = 0
     for _, id in ipairs(ids) do if quests[id].on then on = on + 1 end end
     local text = string.format("Quest Loader: %d quests (%d on), %d spawn files", #ids, on, #spawns)
+    if icon_count > 0 then text = text .. string.format(", %d icon mappings", icon_count) end
     if #failed > 0 then text = text .. string.format("; %d not loaded", #failed) end
     if #missing > 0 then text = text .. "; not hooked: " .. table.concat(missing, ", ") end
     return text
@@ -700,6 +781,8 @@ local function game_quest_ids()
 end
 
 load_all(quest_files, spawn_files)
+read_icons()
+install_icon_hooks()  -- (before the quests: a monster mod's icons work even if its quests can't be added yet)
 if #ids > 0 and not install() then return "Quest Loader: QuestManager isn't up yet; quests not added" end
 install_hooks()
 -- The scripts reloading (a mod or a quest pack changed): the dictionary goes back to the game's before the next run
@@ -805,6 +888,19 @@ void read_folder(const fs::path &dir, std::vector<QuestFile> &out, const std::st
     }
 }
 
+// Quest icon mappings: data/quest_icon_mappings.json of each reframework folder (the PC plugin reads that one file)
+void collect_icons(const fs::path &framework, std::vector<QuestFile> &icons) {
+    for (const auto &root : framework_roots(framework)) {
+        const fs::path path = root / "data" / "quest_icon_mappings.json";
+        std::error_code ec;
+        if (!fs::is_regular_file(path, ec)) continue;
+        std::ifstream in(path, std::ios::binary);
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        if (text.compare(0, 3, "\xEF\xBB\xBF") == 0) text.erase(0, 3);
+        icons.push_back({path.filename().string(), std::move(text), path.string(), root.string(), true});
+    }
+}
+
 void collect(const fs::path &framework, std::vector<QuestFile> &quests, std::vector<QuestFile> &spawns) {
     for (const auto &root : framework_roots(framework))
         for (const char *dir : {"quests", "data/quests"}) {
@@ -898,12 +994,13 @@ const char *quest_language() {
 }  // namespace
 
 bool load_quests(lua_State *L, const fs::path &framework, std::string &message) {
-    std::vector<QuestFile> quests, spawns;
+    std::vector<QuestFile> quests, spawns, icons;
     collect(framework, quests, spawns);
+    collect_icons(framework, icons);
     message.clear();
     // The MOD UI's section (Settings → Mods & cheats → Custom quests): with it off and no quests, nothing runs
     const bool ui = !nnsdk::ini::on("no_quest_loader_ui");
-    if (quests.empty() && spawns.empty() && !ui) return true;
+    if (quests.empty() && spawns.empty() && icons.empty() && !ui) return true;
     const int top = lua_gettop(L);
     if (luaL_loadbufferx(L, kScript, sizeof kScript - 1, "=quest_loader", "t") != LUA_OK) {
         message = lua_tostring(L, -1);
@@ -918,7 +1015,8 @@ bool load_quests(lua_State *L, const fs::path &framework, std::string &message) 
     lua_pushstring(L, framework.c_str());
     lua_pushcclosure(L, export_dir, 1);
     lua_pushboolean(L, ui);
-    const bool ok = lua_pcall(L, 6, 1, 0) == LUA_OK;
+    push_files(L, icons);
+    const bool ok = lua_pcall(L, 7, 1, 0) == LUA_OK;
     if (const char *text = lua_tostring(L, -1)) message = text;
     lua_settop(L, top);
     return ok;
