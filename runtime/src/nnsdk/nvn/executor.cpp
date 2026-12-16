@@ -2684,6 +2684,11 @@ private:
         uint64_t ov_hashes = 0, ov_hash_bytes = 0, ov_hash_ns = 0, ov_watched = 0;
         uint64_t pool_scans = 0, pool_visits = 0, pool_memo = 0;
         uint64_t sets_memo = 0, sets_map = 0, sets_new = 0, set_writes = 0, set_templates = 0, buffer_memo = 0, set0_skipped = 0;
+        // Why a draw didn't take the last draw's buffers (BufferMemo), the first reason found: 0 the last one couldn't
+        // be kept, 1 another layout, 2 another submit, 3 copy table cleared, 4 overlays changed, 5 other shaders,
+        // 6 another range bound, 7 its copy no longer valid (the game wrote it), 8 a built block (c0 / c2) changed,
+        // 9 another count of buffers. And why the last one couldn't be kept: 10 a mirror, 11 a written SSBO, 12 other.
+        uint64_t memo_why[13] = {};
         uint64_t set_alloc_ns = 0, set_update_ns = 0, set_bind_ns = 0, set1_skipped = 0;
         uint64_t pipe_lookups = 0, pipe_memo = 0, pipe_binds = 0, layout_memo = 0, bindless_fast = 0;
         BufferCache::Prof vtx;
@@ -9430,6 +9435,7 @@ void Executor::draw_unmoved(const cmd::Draw& in) {
     static const bool memo_off = NVN_FLAG("no_buffer_memo");
     const bool memo_ok = !memo_off && frame_ != trace_frame_ && !vigilar_nan_;
     bool memo_hit = false, memo_unsafe = false;
+    int memo_unsafe_why = 12;  // (fine_.memo_why: 10 mirror, 11 written SSBO, 12 other)
     static std::vector<MemoSource> memo_sources;  // (this draw's, kept as the memo if it can be)
     memo_sources.clear();
     // c2 (texture handles read as data) and c0 (the driver's SSBO sizes): built from the bindings, the same way for the
@@ -9485,8 +9491,10 @@ void Executor::draw_unmoved(const cmd::Draw& in) {
                 size = std::min<VkDeviceSize>(size, (used + 15) & ~15u);
         return size;
     };
+    int memo_mismatch = 9;
     auto memo_matches = [&]() -> bool {
         const BufferMemo& m = buffer_memo_;
+        memo_mismatch = 9;
         size_t k = 0;
         for (int s = 0; s < kStages; s++) {
             if (!st_.stages[s]) continue;
@@ -9505,29 +9513,34 @@ void Executor::draw_unmoved(const cmd::Draw& in) {
                     const size_t n = static_cast<size_t>(copy_size(s, r, whole));
                     if (n != e.size ||
                         std::hash<std::string_view>{}(std::string_view(reinterpret_cast<const char*>(now), n)) != e.hash)
-                        return false;
+                        return memo_mismatch = 8, false;
                     continue;
                 }
                 const BufferRange range = bound_range(s, r);
                 if (e.kind == MemoSource::Zero) {
-                    if (range.address || range.size) return false;
+                    if (range.address || range.size) return memo_mismatch = 6, false;
                     continue;
                 }
-                if (range.address != e.address || range.size != e.size) return false;
+                if (range.address != e.address || range.size != e.size) return memo_mismatch = 6, false;
                 if (e.kind == MemoSource::Copied) {
                     const auto* hit = copied_.find(range.address, copy_size(s, r, range.size));
-                    if (!hit || hit->first != e.buffer || hit->second != e.offset) return false;
+                    if (!hit || hit->first != e.buffer || hit->second != e.offset) return memo_mismatch = 7, false;
                 }
                 // (Overlay: the same range, and no overlay made, moved or dropped since: the key below)
             }
         }
         return k == m.sources.size();
     };
-    if (memo_ok && buffer_memo_.valid && buffer_memo_.layout == &l && buffer_memo_.copied == copied_.epoch() &&
-        buffer_memo_.overlays == overlay_layout_gen_ && buffer_memo_.overlay_count == overlays_.size() &&
-        buffer_memo_.epoch == descriptor_epoch_ &&
-        std::equal(std::begin(buffer_memo_.stages), std::end(buffer_memo_.stages), std::begin(st_.stages)) &&
-        memo_matches()) {
+    int memo_why = -1;
+    if (memo_ok) {
+        const BufferMemo& m = buffer_memo_;
+        memo_why = !m.valid ? 0 : m.layout != &l ? 1 : m.epoch != descriptor_epoch_ ? 2 : m.copied != copied_.epoch() ? 3
+                 : m.overlays != overlay_layout_gen_ || m.overlay_count != overlays_.size() ? 4
+                 : !std::equal(std::begin(m.stages), std::end(m.stages), std::begin(st_.stages)) ? 5
+                 : memo_matches() ? -1 : memo_mismatch;
+        if (memo_why >= 0 && prof_timing_) fine_.memo_why[memo_why]++;
+    }
+    if (memo_ok && memo_why < 0) {
         memo_hit = true;
         buffers.assign(buffer_memo_.buffers.begin(), buffer_memo_.buffers.end());
         writes.assign(buffer_memo_.writes.begin(), buffer_memo_.writes.end());
@@ -9540,7 +9553,7 @@ void Executor::draw_unmoved(const cmd::Draw& in) {
         if (!st_.stages[s]) continue;
         for (const Resource& r : st_.stages[s]->shader.resources) {
             if (r.kind != Resource::UniformBuffer && r.kind != Resource::StorageBuffer) continue;
-            if (r.kind == Resource::StorageBuffer && r.is_written) memo_unsafe = true;
+            if (r.kind == Resource::StorageBuffer && r.is_written) memo_unsafe = true, memo_unsafe_why = 11;
             BufferRange range{};
             const void* src = nullptr;
             if (r.kind == Resource::StorageBuffer) {
@@ -9641,7 +9654,7 @@ void Executor::draw_unmoved(const cmd::Draw& in) {
                 source.kind = MemoSource::Overlay;
             } else if (mir) {
                 push_buffer(mir->buffer, mirror_offset, range.size);
-                memo_unsafe = true;  // (a mirror is brought up to date when it's looked up: never skipped)
+                memo_unsafe = true, memo_unsafe_why = 10;  // (a mirror is brought up to date when it's looked up: never skipped)
             } else if (const auto* hit = from_game ? copied_.find(range.address, size) : nullptr) {
                 push_buffer(hit->first, hit->second, size);  // ya copiado en este envío
                 source.kind = MemoSource::Copied, source.buffer = hit->first, source.offset = hit->second;
@@ -9673,6 +9686,7 @@ void Executor::draw_unmoved(const cmd::Draw& in) {
     if (!memo_hit) {
         BufferMemo& m = buffer_memo_;
         m.valid = memo_ok && !memo_unsafe && writes.size() == buffers.size();
+        if (memo_ok && !m.valid && prof_timing_) fine_.memo_why[memo_unsafe_why]++;
         if (m.valid) {
             m.layout = &l;
             std::copy(std::begin(st_.stages), std::end(st_.stages), std::begin(m.stages));
@@ -13541,6 +13555,13 @@ void Executor::profile_frame() {
                 f.set_alloc_ns / timed, f.set_update_ns / timed, f.set_bind_ns / timed, f.set1_skipped / frames,
                 f.pipe_lookups / frames, f.pipe_memo / frames, f.pipe_binds / frames, f.layout_memo / frames,
                 f.bindless_fast / frames, f.buffer_memo / frames, f.set0_skipped / frames);
+        NVN_LOG("perfil fino memo de buffers (por frame, por qué no): no guardado %.0f, layout %.0f, envío %.0f, tabla de "
+                "copias %.0f, overlays %.0f, shaders %.0f, rango %.0f, copia caducada %.0f, c0/c2 %.0f, cantidad %.0f; no se "
+                "guardó por: espejo %.0f, SSBO escrito %.0f, otro %.0f\n",
+                f.memo_why[0] / frames, f.memo_why[1] / frames, f.memo_why[2] / frames, f.memo_why[3] / frames,
+                f.memo_why[4] / frames, f.memo_why[5] / frames, f.memo_why[6] / frames, f.memo_why[7] / frames,
+                f.memo_why[8] / frames, f.memo_why[9] / frames, f.memo_why[10] / frames, f.memo_why[11] / frames,
+                f.memo_why[12] / frames);
         fine_ = FineProf{};
         memset(prof_split_ns_, 0, sizeof prof_split_ns_);
     }

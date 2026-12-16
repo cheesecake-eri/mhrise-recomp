@@ -24,9 +24,15 @@ final class PcLooseMod {
 
     // Files of the last select() left out, by kind (.jmap.17 → 3): no converter for them yet
     static final Map<String, Integer> unconverted = new TreeMap<>();
+    // Files of the last convert() whose conversion failed, with why (left out of the mod)
+    static final List<String> failed = new ArrayList<>();
 
     static String unconvertedNote() {
-        if (unconverted.isEmpty()) return "";
+        String fail = "";
+        if (!failed.isEmpty())
+            fail = " (" + failed.size() + " file" + (failed.size() == 1 ? "" : "s") + " failed to convert and left out, e.g. "
+                    + failed.get(0) + ")";
+        if (unconverted.isEmpty()) return fail;
         int n = 0;
         List<String> kinds = new ArrayList<>();
         for (Map.Entry<String, Integer> e : unconverted.entrySet()) {
@@ -34,7 +40,7 @@ final class PcLooseMod {
             kinds.add(e.getKey() + " ×" + e.getValue());
         }
         return " (" + n + " file" + (n == 1 ? "" : "s") + " left out, no converter for them yet: "
-                + String.join(", ", kinds) + ")";
+                + String.join(", ", kinds) + ")" + fail;
     }
 
     static Map<String, File> select(Map<String, File> files) throws IOException {
@@ -172,60 +178,67 @@ final class PcLooseMod {
         }
         unmatched = missing.size();
         updated = 0;
+        failed.clear();
         int done = 0;
         for (Map.Entry<String, File> e : input.entrySet()) {
             String rel = e.getKey();
             ++done;
             ModFiles.step("Converting " + done + " of " + input.size() + ": " + rel.substring(rel.lastIndexOf('/') + 1),
                     50 + 45 * done / input.size(), "CONVERT " + done + "/" + input.size());
-            File file = e.getValue();
-            if (rel.endsWith(".motfsm2.43") || rel.endsWith(".bnk.2.x64")) {
-                File converted = File.createTempFile("converted-", ".bin", work);
-                try {
-                    if (rel.endsWith(".motfsm2.43"))
-                        RiseMotionFsm.convert(file, converted);
-                    else {
-                        rel = switchBank(rel);
-                        RiseSoundBank.convert(file, originals.get(RisePak.hash(NSW + rel)), compressed, converted);
+            // (one file that doesn't convert is left out and said, not the whole mod refused)
+            try {
+                File file = e.getValue();
+                if (rel.endsWith(".motfsm2.43") || rel.endsWith(".bnk.2.x64")) {
+                    File converted = File.createTempFile("converted-", ".bin", work);
+                    try {
+                        if (rel.endsWith(".motfsm2.43"))
+                            RiseMotionFsm.convert(file, converted);
+                        else {
+                            rel = switchBank(rel);
+                            RiseSoundBank.convert(file, originals.get(RisePak.hash(NSW + rel)), compressed, converted);
+                        }
+                    } catch (IOException error) {
+                        throw new IOException(rel + ": " + error.getMessage(), error);
                     }
-                } catch (IOException error) {
-                    throw new IOException(rel + ": " + error.getMessage(), error);
+                    result.put(NSW + rel, converted);
+                    continue;
                 }
-                result.put(NSW + rel, converted);
-                continue;
-            }
-            if (RSZ.matcher(rel).matches() && !crcs.isEmpty()) {
-                byte[] bytes = Files.readAllBytes(file.toPath());
-                int n = RiseRsz.update(bytes, crcs);
-                if (n > 0) {
-                    file = File.createTempFile("rsz-", ".bin", work);
-                    Files.write(file.toPath(), bytes);
-                    updated++;
+                if (RSZ.matcher(rel).matches() && !crcs.isEmpty()) {
+                    byte[] bytes = Files.readAllBytes(file.toPath());
+                    int n = RiseRsz.update(bytes, crcs);
+                    if (n > 0) {
+                        file = File.createTempFile("rsz-", ".bin", work);
+                        Files.write(file.toPath(), bytes);
+                        updated++;
+                    }
                 }
-            }
-            if (PcPrefabs.isMaterial(rel)) {
-                byte[] bytes = Files.readAllBytes(file.toPath());
-                byte[] fixed = PcPrefabs.fixMaterial(bytes);
-                if (fixed != bytes) {
-                    file = File.createTempFile("mdf2-", ".bin", work);
-                    Files.write(file.toPath(), fixed);
+                if (PcPrefabs.isMaterial(rel)) {
+                    byte[] bytes = Files.readAllBytes(file.toPath());
+                    byte[] fixed = PcPrefabs.fixMaterial(bytes);
+                    if (fixed != bytes) {
+                        file = File.createTempFile("mdf2-", ".bin", work);
+                        Files.write(file.toPath(), fixed);
+                    }
                 }
-            }
-            if (!rel.endsWith(".tex.28")) {
-                result.put(NSW + rel, file);
-                continue;
-            }
-            boolean streaming = rel.startsWith("streaming/");
-            RisePak.Entry target = originals.get(RisePak.hash(NSW + rel));
-            if (!streaming || target != null)
-                texture(result, rel, file, target, streaming, compressed, work);
-            if (streaming) {
-                String resident = rel.substring(10);
-                RisePak.Entry base = originals.get(RisePak.hash(NSW + resident));
-                if (!input.containsKey(resident) && base != null)
-                    texture(result, resident, file, base, true, compressed, work);
-                else if (target == null && base == null)
-                    throw new IOException("No NS streaming or resident target for " + rel);
+                if (!rel.endsWith(".tex.28")) {
+                    result.put(NSW + rel, file);
+                    continue;
+                }
+                boolean streaming = rel.startsWith("streaming/");
+                RisePak.Entry target = originals.get(RisePak.hash(NSW + rel));
+                if (!streaming || target != null)
+                    texture(result, rel, file, target, streaming, compressed, work);
+                if (streaming) {
+                    String resident = rel.substring(10);
+                    RisePak.Entry base = originals.get(RisePak.hash(NSW + resident));
+                    if (!input.containsKey(resident) && base != null)
+                        texture(result, resident, file, base, true, compressed, work);
+                    else if (target == null && base == null)
+                        throw new IOException("No NS streaming or resident target for " + rel);
+                }
+            } catch (IOException error) {
+                String message = error.getMessage() == null ? error.getClass().getSimpleName() : error.getMessage();
+                failed.add(message.startsWith(rel) ? message : rel + ": " + message);
             }
         }
         if (result.isEmpty())

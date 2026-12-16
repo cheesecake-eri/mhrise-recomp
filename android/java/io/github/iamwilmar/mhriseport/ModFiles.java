@@ -390,6 +390,14 @@ final class ModFiles {
                         + " left out: they don't work on the Switch" + (PcPrefabs.moved > 0 ? "; " + PcPrefabs.moved
                         + " model files moved to the folder the prefab named" : "") + ")";
             description += PcLooseMod.unconvertedNote();
+            if (!PcLooseMod.failed.isEmpty() || !PcLooseMod.unconverted.isEmpty()) {
+                // (all of them, in the mod's folder: the toast only has room for one)
+                StringBuilder left = new StringBuilder("Files of this mod left out when it was added:\n\n");
+                for (Map.Entry<String, Integer> k : PcLooseMod.unconverted.entrySet())
+                    left.append("no converter yet: ").append(k.getKey()).append(" x").append(k.getValue()).append('\n');
+                for (String f : PcLooseMod.failed) left.append("failed: ").append(f).append('\n');
+                Files.write(new File(staged, "left out.txt").toPath(), left.toString().getBytes(StandardCharsets.UTF_8));
+            }
             if (PcLooseMod.unmatched > 0)
                 description += " (" + PcLooseMod.unmatched + " class versions not found in the Switch game: a weapon "
                         + "or prefab may not load)";

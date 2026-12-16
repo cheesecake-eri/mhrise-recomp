@@ -850,20 +850,7 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
         ModFiles.done();
         if (request == IMPORT_MOD) ModFiles.step(null, 0, "STARTING");
         final boolean[] running = {true};
-        // A big mod (a PC .pak of a new monster: thousands of files) takes minutes: what it's doing, every few seconds,
-        // so it doesn't look like nothing happened
-        final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
-        ui.postDelayed(new Runnable() {
-            @Override
-            public void run() {
-                if (!running[0]) return;
-                String now = ModFiles.progress;
-                int at = ModFiles.percent;
-                if (now != null && !isFinishing())
-                    Toast.makeText(GameActivity.this, (at >= 0 ? at + " % · " : "") + now + "…", Toast.LENGTH_SHORT).show();
-                ui.postDelayed(this, 4000);
-            }
-        }, 4000);
+        // (how far a big mod is: the overlay's MOD line, hud.cpp, not a toast every few seconds)
         new Thread(() -> {
             String done;
             try {

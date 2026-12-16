@@ -150,11 +150,16 @@ final class RiseTexture {
                     int rows = div(Math.max(1, y >> i), block), width = div(Math.max(1, w >> i), block);
                     int pitch = Math.multiplyExact(width, bpp);
                     int slices = Math.max(1, depth >> i), record = 16 * (image * levels + i);
-                    long sliceSize = (long) pitch * rows, size = sliceSize * slices, offset = srcMips.getLong(record);
-                    if (size > Integer.MAX_VALUE || srcMips.getInt(record + 8) != pitch
+                    // The PC game's own layout pads each row of a mip to 256 bytes (Direct3D 12's row pitch: a 32x32
+                    // BC7 mip is 128 bytes a row of blocks, stored in 256), as textures saved from the game's files keep
+                    // it; others are packed. The rows are read at the pitch the table gives, and written packed.
+                    int srcPitch = srcMips.getInt(record + 8);
+                    long sliceSize = (long) srcPitch * rows, size = sliceSize * slices, offset = srcMips.getLong(record);
+                    if (size > Integer.MAX_VALUE || srcPitch < pitch || (srcPitch != pitch && srcPitch % 256 != 0)
                             || srcMips.getInt(record + 12) != sliceSize || offset < HEADER + table.length
                             || offset > in.length() - size)
-                        throw new IOException("Invalid PC texture mip " + i);
+                        throw new IOException("Invalid PC texture mip " + i + " (" + Math.max(1, w >> i) + "x"
+                                + Math.max(1, y >> i) + ", pitch " + srcPitch + " for rows of " + pitch + " bytes)");
                     ByteBuffer pixels = in.getChannel().map(FileChannel.MapMode.READ_ONLY, offset, size);
                     int bh = 1 << baseHeight;
                     while (bh > 1 && rows <= 4 * bh) bh /= 2;
@@ -178,7 +183,7 @@ final class RiseTexture {
                                             int z = slab * bd + dz;
                                             if (z >= slices || row >= rows || x >= pitch)
                                                 continue;
-                                            pixels.position((z * rows + row) * pitch + x);
+                                            pixels.position((z * rows + row) * srcPitch + x);
                                             pixels.get(gob, s, Math.min(16, pitch - x));
                                         }
                                         for (int j = 511; j >= 0; j--)
