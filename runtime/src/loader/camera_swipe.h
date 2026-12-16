@@ -7,6 +7,9 @@ struct lua_State;
 namespace camera_swipe {
 // A drag on the game, as fractions of the screen's height (Swipe speed applied): +x right, +y down
 void add(float dx, float dy);
+// The right stick the touch side sends (+x right, +y up), while a finger holds it (a swipe on the stick included): the
+// script learns from it which way the stick turns the camera
+void touch_stick(float rx, float ry, bool held);
 // Axes the game's camera is turned directly right now: bit 0 across (yaw), bit 1 up and down (pitch). 0 while the
 // script hasn't said so in the last quarter second (no Lua runtime, a menu, a cutscene, another camera)
 unsigned direct();

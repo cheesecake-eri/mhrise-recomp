@@ -8,9 +8,10 @@
 // The player camera (snow.CameraManager._RefPlayerCameraBehavior, a snow.camera.PlayerCamera) keeps where it wants to
 // look in _CameraParamIdeal._CameraEulerAngle, a vector of angles, and eases _CameraParamReal towards it. The script
 // adds the drag to that wanted angle before each frame's update. Which component is the turn across and which is up
-// and down, and which way each goes, isn't taken on trust: the script watches the game turn the camera by the stick
-// (CameraInput._CameraOperation) and learns both from it, so the camera options (reversed axes) are followed as they
-// are. Until it has seen an axis turned by the stick, a drag on that axis still goes through the stick (the first
+// and down, and which way each goes, isn't taken on trust: the script watches the game turn the camera by the right
+// stick the touch side sends (not the game's CameraInput._CameraOperation, whose x and y aren't the stick's across and
+// up: the first try learned up and down as the turn across from it) and learns both, so the camera options (reversed
+// axes) are followed as they are. Until it has seen an axis turned by the stick, a drag on that axis still goes through the stick (the first
 // drag of a session teaches it in a few frames); in menus, cutscenes and the other cameras (fixed, photo, drone...)
 // drags go to the stick, which the game then uses or ignores as it always did. If the game is seen to put the angle
 // back after it's written, the script gives up and the stick does it all.
@@ -26,6 +27,8 @@ namespace camera_swipe {
 namespace {
 std::atomic<uint64_t> g_dx{0}, g_dy{0};  // (float bits, added with compare-exchange)
 std::atomic<unsigned> g_mask{0};
+std::atomic<float> g_stick_x{0}, g_stick_y{0};
+std::atomic<bool> g_stick_held{false};
 std::atomic<int64_t> g_mask_at{0};
 
 int64_t now_ms() {
@@ -56,6 +59,12 @@ void add(float dx, float dy) {
     if (dy != 0) accumulate(g_dy, dy);
 }
 
+void touch_stick(float rx, float ry, bool held) {
+    g_stick_x.store(held ? rx : 0, std::memory_order_relaxed);
+    g_stick_y.store(held ? ry : 0, std::memory_order_relaxed);
+    g_stick_held.store(held, std::memory_order_relaxed);
+}
+
 unsigned direct() {
     if (now_ms() - g_mask_at.load(std::memory_order_relaxed) > 250) return 0;
     return g_mask.load(std::memory_order_relaxed);
@@ -70,7 +79,7 @@ namespace mod_lua {
 namespace {
 
 constexpr char kScript[] = R"lua(
-local take, set_direct = ...
+local take, set_direct, touch_stick = ...
 
 -- A drag of the screen's height turns the camera this far at 100 % Swipe speed (radians)
 local GAIN = 2.1
@@ -107,6 +116,7 @@ local lo, hi             -- the up and down range the game's stick reached
 local previous           -- last frame's angles {x, y, z}
 local wrote              -- what was written last frame {stick axis, component, before, delta} for the check below
 local misses, broken = 0, false
+local stick_before       -- the touch right stick at last frame's update {x, y}, while a finger held it
 local said = {}
 
 local function say(key, text)
@@ -118,7 +128,7 @@ end
 local function off()
     take()               -- (drags made meanwhile are the stick's)
     set_direct(0)
-    previous, wrote = nil, nil
+    previous, wrote, stick_before = nil, nil, nil
 end
 
 local function learn(axis, op, other, angles)
@@ -188,17 +198,24 @@ re.on_pre_application_entry("UpdateBehavior", function()
                 return off()
             end
         end
-    elseif not wrote then
-        local op = field(input, "_CameraOperation")
-        if op then
-            learn("x", op.x, op.y, angles)
-            learn("y", op.y, op.x, angles)
-            local p = learned.y
-            if p and previous and math.abs(op.y) > 0.3 then
-                local a = component(angles, p.component)
-                lo, hi = math.min(lo or a, a), math.max(hi or a, a)
-            end
+    elseif not wrote and stick_before then
+        -- (the stick as it was in the frame that turned the camera from last time's angles to these)
+        local sx, sy = stick_before[1], stick_before[2]
+        learn("x", sx, sy, angles)
+        learn("y", sy, sx, angles)
+        if learned.x and learned.y and learned.x.component == learned.y.component then
+            learned.y = nil  -- (both on one angle: up and down was seen wrong, see it again)
+            votes.y = {}
         end
+        local p = learned.y
+        if p and previous and math.abs(sy) > 0.3 then
+            local a = component(angles, p.component)
+            lo, hi = math.min(lo or a, a), math.max(hi or a, a)
+        end
+    end
+    do
+        local sx, sy, held = touch_stick()
+        stick_before = held and {sx, sy} or nil
     end
 
     local mask = (learned.x and 1 or 0) | (learned.y and 2 or 0)
@@ -244,6 +261,13 @@ int take(lua_State *L) {
     return 2;
 }
 
+int touch_stick(lua_State *L) {
+    lua_pushnumber(L, camera_swipe::g_stick_x.load(std::memory_order_relaxed));
+    lua_pushnumber(L, camera_swipe::g_stick_y.load(std::memory_order_relaxed));
+    lua_pushboolean(L, camera_swipe::g_stick_held.load(std::memory_order_relaxed));
+    return 3;
+}
+
 int set_direct(lua_State *L) {
     camera_swipe::g_mask.store(static_cast<unsigned>(luaL_checkinteger(L, 1)) & 3u, std::memory_order_relaxed);
     camera_swipe::g_mask_at.store(camera_swipe::now_ms(), std::memory_order_relaxed);
@@ -259,7 +283,8 @@ void add_camera_swipe(lua_State *L) {
     } else {
         lua_pushcfunction(L, take);
         lua_pushcfunction(L, set_direct);
-        if (lua_pcall(L, 2, 0, 0) != LUA_OK) fprintf(stderr, "[camera] %s\n", lua_tostring(L, -1));
+        lua_pushcfunction(L, touch_stick);
+        if (lua_pcall(L, 3, 0, 0) != LUA_OK) fprintf(stderr, "[camera] %s\n", lua_tostring(L, -1));
     }
     lua_settop(L, top);
 }

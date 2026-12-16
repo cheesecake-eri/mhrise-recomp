@@ -789,6 +789,7 @@ extern "C" JNIEXPORT void JNICALL Java_io_github_iamwilmar_mhriseport_GameActivi
     const uint32_t on = static_cast<uint32_t>(sticks_on) & 3u;
     const uint32_t was = g_touch_sticks_on.exchange(on);
     const float v[4] = {lx, ly, rx, ry};
+    camera_swipe::touch_stick(rx, ry, (on & 2u) != 0);
     const uint32_t forced = g_forced_sticks;  // (one a combo holds stays the combo's until it lets go)
     for (int k = 0; k < 4; k++) {
         g_touch_sticks[k] = to_stick(v[k]);
