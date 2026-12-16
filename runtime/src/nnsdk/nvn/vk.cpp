@@ -1,3 +1,4 @@
+#include "nnsdk/nvn/cmd_thread.h"
 #include "nnsdk/nvn/vk.h"
 
 #include <sys/stat.h>
@@ -437,6 +438,9 @@ bool create(VkContext& c, bool system_driver) {
         c.draw_indexed_indirect_count = reinterpret_cast<PFN_vkCmdDrawIndexedIndirectCountKHR>(
             vkGetDeviceProcAddr(c.device, "vkCmdDrawIndexedIndirectCountKHR"));
         c.draw_indirect_count = reinterpret_cast<PFN_vkCmdDrawIndirectCountKHR>(vkGetDeviceProcAddr(c.device, "vkCmdDrawIndirectCountKHR"));
+        // (the executor records them into its command buffer: through the recording thread, in order: cmd_thread.cpp)
+        c.draw_indexed_indirect_count = cmd_thread_wrap_indexed_count(c.draw_indexed_indirect_count);
+        c.draw_indirect_count = cmd_thread_wrap_count(c.draw_indirect_count);
     }
     if (const char* probe = getenv("NIER_SONDA_MEMORIA"); probe && *probe) probe_limits(c);
     return true;

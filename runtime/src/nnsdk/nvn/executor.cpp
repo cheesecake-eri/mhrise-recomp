@@ -44,6 +44,7 @@
 #include "nnsdk/ldn_net.h"
 #include "nnsdk/nvn/astc.h"
 #include "nnsdk/nvn/bcn.h"
+#include "nnsdk/nvn/cmd_thread.h"
 #include "nnsdk/nvn/commands.h"
 #include "nnsdk/nvn/count_check.h"
 #include "nnsdk/watch.h"
@@ -1346,6 +1347,30 @@ private:
     // La última pipeline encontrada en pipelines_ y su clave entera: un draw con la misma clave (los seguidos con el mismo
     // estado) se salta el hash de sus ~440 bytes y la búsqueda. <datos>/no_pipeline_memo (en vivo): como antes.
     VkPipeline last_pipeline_ = VK_NULL_HANDLE;
+    // The quick path of pipeline(): the last pipeline found, with what its key was made from that a draw can change
+    // without a state command (the pass, the shaders swapped in for a draw, the depth test and blending it adjusts) and
+    // the stamp of everything else (apply: every command that may change state moves it). The same: that pipeline, with
+    // no key built at all. <data>/no_pso_stamp: the key every draw, as before.
+    struct FastPso {
+        uint64_t stamp;
+        const ProgramStage* stages[kStages];
+        uint64_t spirv[kStages];  // (a stage translated later keeps its pointer: its id, and its compaction mark, too)
+        uint8_t compaction[kStages];
+        PolygonState polygon;
+        DepthStencilState ds;
+        ColorState color;
+        ChannelMaskState masks;
+        BlendState blend[8];
+        MultisampleState multisample;
+        VkRenderPass rp;
+        const void* layout;
+        uint32_t formats[8], depth, keep_masks, primitive, color_count, samples, patch_size;
+        uint8_t indexed, restart;
+    };
+    FastPso fast_pso_{};
+    VkPipeline fast_pipeline_ = VK_NULL_HANDLE;
+    uint64_t pso_stamp_ = 1;
+    bool pso_stamp_on_ = true;
     uint64_t last_pipeline_hash_ = 0;
     PipelineKey last_pipeline_key_{};
     bool memo_pipeline_ = true;    // interruptor no_pipeline_memo (read_flags)
@@ -1632,6 +1657,19 @@ private:
     // primera vez que se ven (tirones al entrar en cada zona).
     VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
     VkPipeline bound_graphics_ = VK_NULL_HANDLE;  // el enlazado en cmd_
+    // What dispatch() last bound for compute in cmd_ (Cherry Native's dispatch skip): the same pipeline or bindless set
+    // again isn't bound again. Anything else binding for compute in cmd_ calls unbind_compute; a new command buffer too.
+    // <data>/no_compute_skip: every dispatch binds all, as before.
+    VkPipeline bound_compute_ = VK_NULL_HANDLE;
+    VkPipelineLayout bound_compute_layout_ = VK_NULL_HANDLE;
+    VkDescriptorSet bound_compute_bindless_ = VK_NULL_HANDLE;
+    bool compute_skip_ = true;
+    uint64_t compute_binds_skipped_ = 0;
+    void unbind_compute() {
+        bound_compute_ = VK_NULL_HANDLE;
+        bound_compute_layout_ = VK_NULL_HANDLE;
+        bound_compute_bindless_ = VK_NULL_HANDLE;
+    }
     struct DynamicState {
         VkViewport viewport;
         VkRect2D scissor;
@@ -1980,11 +2018,18 @@ private:
             version_++;
             for (uint64_t p = address >> kPageShift, end = (address + std::max<uint64_t>(size, 1) - 1) >> kPageShift; p <= end; p++)
                 writes_[page_slot(p)]++;
+            for (uint64_t p = address >> kBigShift, end = (address + std::max<uint64_t>(size, 1) - 1) >> kBigShift; p <= end; p++)
+                big_writes_[page_slot(p)]++;
             invalidations_++;
         }
 
     private:
-        static constexpr size_t kSize = 8192, kProbe = 32, kPageShift = 12, kPageSlots = 1 << 14;
+        // Counted by 256-byte block, not by 4 KB page: MH Rise writes each draw's constants (UpdateUniformBuffer, a
+        // few hundred bytes) next to the last draw's in the same page, so with pages every update threw away the copies of
+        // its neighbours, still the same bytes, and the next draw that bound them copied them again (and the draw buffer
+        // memo never held). 256 bytes is NVN's uniform buffer alignment, so two of them rarely share a block (and when they do,
+        // it only copies again, as before).
+        static constexpr size_t kSize = 8192, kProbe = 32, kPageShift = 8, kBigShift = 12, kPageSlots = 1 << 16;
         struct Slot {
             uint64_t address = 0, size = 0, epoch = 0, stamp = 0, invalidations = 0;
             std::pair<VkBuffer, VkDeviceSize> value{};
@@ -1993,15 +2038,20 @@ private:
             uint64_t h = (address ^ (size * 0x9E3779B97F4A7C15ULL)) * 0xff51afd7ed558ccdULL;
             return static_cast<size_t>(h >> 51) & (kSize - 1);
         }
-        static size_t page_slot(uint64_t page) { return static_cast<size_t>((page * 0x9E3779B97F4A7C15ULL) >> 50); }
+        static size_t page_slot(uint64_t page) { return static_cast<size_t>((page * 0x9E3779B97F4A7C15ULL) >> 48); }  // (16 bits)
+        // (a copy over 16 KB is checked by 4 KB page, as before: by block, a big storage buffer would be thousands of sums)
         uint64_t stamp(uint64_t address, uint64_t size) const {
             uint64_t sum = 0;
-            for (uint64_t p = address >> kPageShift, end = (address + std::max<uint64_t>(size, 1) - 1) >> kPageShift; p <= end; p++)
-                sum += writes_[page_slot(p)];
+            const bool big = size > (16u << 10);
+            const size_t shift = big ? kBigShift : kPageShift;
+            const std::vector<uint32_t>& counts = big ? big_writes_ : writes_;
+            for (uint64_t p = address >> shift, end = (address + std::max<uint64_t>(size, 1) - 1) >> shift; p <= end; p++)
+                sum += counts[page_slot(p)];
             return sum;
         }
         std::vector<Slot> slots_ = std::vector<Slot>(kSize);
-        std::vector<uint32_t> writes_ = std::vector<uint32_t>(kPageSlots);  // escrituras por página (por hash)
+        std::vector<uint32_t> writes_ = std::vector<uint32_t>(kPageSlots);      // escrituras por bloque de 256 (por hash)
+        std::vector<uint32_t> big_writes_ = std::vector<uint32_t>(kPageSlots);  // y por página de 4 KB
         uint64_t epoch_ = 1, invalidations_ = 0, version_ = 0;
     };
     CopiedTable copied_;
@@ -2690,7 +2740,7 @@ private:
         // 9 another count of buffers. And why the last one couldn't be kept: 10 a mirror, 11 a written SSBO, 12 other.
         uint64_t memo_why[13] = {};
         uint64_t set_alloc_ns = 0, set_update_ns = 0, set_bind_ns = 0, set1_skipped = 0;
-        uint64_t pipe_lookups = 0, pipe_memo = 0, pipe_binds = 0, layout_memo = 0, bindless_fast = 0;
+        uint64_t pipe_lookups = 0, pipe_memo = 0, pipe_binds = 0, layout_memo = 0, bindless_fast = 0, pso_fast = 0;
         BufferCache::Prof vtx;
     };
     FineProf fine_;
@@ -2985,6 +3035,7 @@ void Executor::begin() {
     cmd_ = f.cmd;
     submit_draws_ = draws_;
     bound_graphics_ = VK_NULL_HANDLE;  // un command buffer nuevo no tiene nada enlazado
+    unbind_compute();
     bound_set1_ = VK_NULL_HANDLE;
     bound_set1_layout_ = bound_set0_layout_ = VK_NULL_HANDLE;
     bound_set0_ = VK_NULL_HANDLE;
@@ -2996,6 +3047,7 @@ void Executor::begin() {
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkResetCommandBuffer(cmd_, 0);
     vkBeginCommandBuffer(cmd_, &bi);
+    cmd_thread_start(cmd_);  // (its vkCmd* calls recorded on the recording thread until vkEndCommandBuffer: cmd_thread.cpp)
     recording_ = true;
     // Copias de lectura de lo que escribió el envío anterior, al empezar este (al final de cada command buffer
     // coincidían con pérdidas de la GPU). Se entregan cuando termine este envío.
@@ -3807,6 +3859,7 @@ void Executor::run(const std::vector<const CommandList*>& lists) {
     split_ = !NVN_FLAG("single_submit");
     gpu_stamps_ = !NVN_FLAG("ts_cpu");
     skip_compaction_gs_ = !NVN_FLAG("no_gs_skip");
+    pso_stamp_++;  // (a switch just read may change what a key is made from: no quick path across it)
     log_state_ = NVN_FLAG("verbose_log");
     fast_depth_ = NVN_FLAG("fast_depth");
     prof_gpu_report();
@@ -3931,6 +3984,8 @@ void Executor::read_flags() {
     templates_ = !NVN_FLAG("no_templates");
     skip_set1_ = !NVN_FLAG("no_skip_set1");
     memo_layout_ = !NVN_FLAG("no_layout_memo");
+    pso_stamp_on_ = !NVN_FLAG("no_pso_stamp");
+    compute_skip_ = !NVN_FLAG("no_compute_skip");
     buffer_cache_.watch = NVN_FLAG("watch_vertices");
     buffer_cache_.front = !NVN_FLAG("no_vertex_front");
     watch_overlays_ = NVN_FLAG("watch_overlays");
@@ -3975,6 +4030,16 @@ void Executor::apply(const Command& c) {
     std::visit(
         [&](const auto& v) {
             using T = std::decay_t<decltype(v)>;
+            // Any command that may change what a pipeline is made from moves the stamp (Executor::pipeline's quick path,
+            // after Cherry Native's draw cache): only these leave it, the ones that bind data, not state
+            if constexpr (!(std::is_same_v<T, cmd::BindUniformBuffers> || std::is_same_v<T, cmd::BindStorageBuffer> ||
+                            std::is_same_v<T, cmd::BindTexture> || std::is_same_v<T, cmd::BindSampler> ||
+                            std::is_same_v<T, cmd::BindImage> || std::is_same_v<T, cmd::BindVertexBuffers> ||
+                            std::is_same_v<T, cmd::UpdateBuffer> || std::is_same_v<T, cmd::Draw> ||
+                            std::is_same_v<T, cmd::Viewport> || std::is_same_v<T, cmd::Scissor> ||
+                            std::is_same_v<T, cmd::ReportValue> || std::is_same_v<T, cmd::ReportCounter> ||
+                            std::is_same_v<T, cmd::FenceSync>))
+                pso_stamp_++;
             if constexpr (std::is_same_v<T, cmd::SetRenderTargets>) {
                 apply_render_targets(v);
             } else if constexpr (std::is_same_v<T, cmd::ClearColor>) {
@@ -4835,6 +4900,9 @@ bool Executor::astc_self_test() {
             wr[k].pBufferInfo = k ? &to : &in;
         }
         vkUpdateDescriptorSets(c->device, 2, wr, 0, nullptr);
+        // (the submission's command buffer comes from this same pool, which only one thread may use at a time: its calls
+        // still waiting on the recording thread are made first, and the rest of it is recorded here: cmd_thread.cpp)
+        cmd_thread_stop();
         VkCommandBufferAllocateInfo ci{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
         ci.commandPool = pool_;
         ci.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
@@ -4950,6 +5018,7 @@ bool Executor::astc_gpu_encode(const LevelLayout& lv, bcn::Kind kind, const uint
     const uint32_t params[3] = {lv.width_blocks, lv.height_blocks, gx};
     note_gpu_work();
     vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, astc_pipeline_);
+    unbind_compute();  // (what dispatch() bound is gone)
     vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, astc_layout_, 0, 1, &set, 0, nullptr);
     vkCmdPushConstants(cmd_, astc_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof params, params);
     vkCmdDispatch(cmd_, gx, gy, 1);
@@ -5079,6 +5148,7 @@ bool Executor::gpu_unswizzle(const LevelLayout& lv, uint32_t bpb, const uint8_t*
     const uint32_t params[9] = {row_bytes / 16, rows, lv.height_blocks, bh, bd, block_size, block_row_size, slice_size, gx};
     note_gpu_work();
     vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, unswizzle_pipeline_);
+    unbind_compute();  // (what dispatch() bound is gone)
     vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, unswizzle_layout_, 0, 1, &set, 0, nullptr);
     vkCmdPushConstants(cmd_, unswizzle_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof params, params);
     vkCmdDispatch(cmd_, gx, gy, 1);
@@ -5098,6 +5168,7 @@ bool Executor::bc_gpu_decode(const Texture& t, const LevelLayout& lv, VkBuffer b
     LoadTimer timer(*this, kLdDeswizzle, size_t{lv.width} * lv.height * 4);
     note_gpu_work();
     vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, bc_pipeline_);
+    unbind_compute();  // (what dispatch() bound is gone)
     bool any = false;
     for (uint32_t z = 0; z < std::max(lv.depth, 1u); z++) {
         for (uint32_t by = 0; by < lv.height_blocks; by += per_chunk) {
@@ -7729,6 +7800,39 @@ VkResult make_compute_pipeline(VkShaderModule module, VkPipelineLayout layout, V
 VkPipeline Executor::pipeline(const cmd::Draw& d, VkRenderPass rp, Layout& l, uint32_t color_count,
                               VkSampleCountFlagBits samples) {
     if (prof_timing_) fine_.pipe_lookups++;
+    FastPso fast;
+    memset(&fast, 0, sizeof fast);
+    const bool fast_ok = pso_stamp_on_ && memo_pipeline_ && !per_stage_keys_ && !prof_count_stage_keys_;
+    if (fast_ok) {
+        fast.stamp = pso_stamp_;
+        memcpy(fast.stages, st_.stages, sizeof fast.stages);
+        for (int s = 0; s < kStages; s++)
+            if (st_.stages[s]) fast.spirv[s] = st_.stages[s]->spirv_id, fast.compaction[s] = st_.stages[s]->compaction_gs;
+        memcpy(&fast.polygon, &st_.polygon, sizeof fast.polygon);
+        memcpy(&fast.ds, &st_.depth_stencil, sizeof fast.ds);
+        memcpy(&fast.color, &st_.color, sizeof fast.color);
+        memcpy(&fast.masks, &st_.masks, sizeof fast.masks);
+        memcpy(fast.blend, st_.blend, sizeof fast.blend);
+        memcpy(&fast.multisample, &st_.multisample, sizeof fast.multisample);
+        fast.rp = rp;
+        fast.layout = &l;
+        for (int k = 0; k < 8; k++) fast.formats[k] = static_cast<uint32_t>(rp_formats_[k]);
+        fast.depth = static_cast<uint32_t>(rp_depth_);
+        fast.keep_masks = rp_keep_masks_;
+        fast.primitive = static_cast<uint32_t>(d.primitive);
+        fast.color_count = color_count;
+        fast.samples = static_cast<uint32_t>(samples);
+        fast.patch_size = st_.patch_size;
+        fast.indexed = d.index_type >= 0 ? static_cast<uint8_t>(1 + d.index_type) : 0;
+        fast.restart = st_.primitive_restart;
+        if (fast_pipeline_ && memcmp(&fast, &fast_pso_, sizeof fast) == 0) {
+            if (prof_timing_) fine_.pipe_memo++, fine_.pso_fast++;
+            return fast_pipeline_;
+        }
+    }
+    auto keep_fast = [&](VkPipeline p) {  // (the pipeline this draw's state gave: the next draw's quick path)
+        if (fast_ok && p) fast_pso_ = fast, fast_pipeline_ = p;
+    };
     PipelineKey key;
     memset(&key, 0, sizeof key);
     // Por lo traducido, no por la etapa: los programas del juego con el mismo código comparten pipelines (antes cada
@@ -7809,6 +7913,7 @@ VkPipeline Executor::pipeline(const cmd::Draw& d, VkRenderPass rp, Layout& l, ui
     }
     if (memo) {
         if (prof_timing_) fine_.pipe_memo++;
+        keep_fast(last_pipeline_);
         return last_pipeline_;
     }
     if (auto it = pipelines_.find(h); it != pipelines_.end()) {
@@ -7819,6 +7924,7 @@ VkPipeline Executor::pipeline(const cmd::Draw& d, VkRenderPass rp, Layout& l, ui
             last_pipeline_ = it->second;
             last_pipeline_hash_ = h;
             memcpy(&last_pipeline_key_, &key, sizeof key);
+            keep_fast(it->second);
         }
         return it->second;
     }
@@ -11949,7 +12055,6 @@ void Executor::dispatch(const cmd::Dispatch& v) {
     Layout& l = early_layout ? *early_layout : layout(stages);
     VkPipeline p = compute_pipeline(*cs, l);
     if (!p) return skipped("sin pipeline");
-    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p);
 
     // c0 del driver: handles de textura y tabla de storage buffers (dirección real y tamaño; el shader
     // calcula cada acceso como dirección − base y el buffer enlazado empieza en esa dirección).
@@ -12157,12 +12262,34 @@ void Executor::dispatch(const cmd::Dispatch& v) {
         writes.push_back(w);
     }
     vkUpdateDescriptorSets(vk()->device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
-    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, l.pipeline, 0, 1, &set, 0, nullptr);
-    if (bindless) vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, l.pipeline, nvnshader::kBindlessSet, 1, &bindless, 0, nullptr);
     barrier();  // lo que leyeron draws anteriores de un overlay que este compute va a pisar
-    vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p);
-    vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, l.pipeline, 0, 1, &set, 0, nullptr);
-    if (bindless) vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, l.pipeline, nvnshader::kBindlessSet, 1, &bindless, 0, nullptr);
+    // Bound once, after the barrier (a barrier keeps what's bound): the pipeline and the bindless set only when they
+    // aren't what the last dispatch left; set 0 is this dispatch's own, always new.
+    if (!compute_skip_) unbind_compute();
+    if (bound_compute_layout_ != l.pipeline) {  // (a set bound with another layout may be gone: bound again)
+        bound_compute_layout_ = l.pipeline;
+        bound_compute_bindless_ = VK_NULL_HANDLE;
+    }
+    if (bound_compute_ != p) {
+        vkCmdBindPipeline(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, p);
+        bound_compute_ = p;
+    } else {
+        compute_binds_skipped_++;
+    }
+    if (bindless && bindless == bound_compute_bindless_) {
+        compute_binds_skipped_++;
+        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, l.pipeline, 0, 1, &set, 0, nullptr);
+    } else if (bindless && nvnshader::kBindlessSet == 1) {
+        const VkDescriptorSet both[2] = {set, bindless};  // (sets 0 and 1 in one call)
+        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, l.pipeline, 0, 2, both, 0, nullptr);
+        bound_compute_bindless_ = bindless;
+    } else {
+        vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, l.pipeline, 0, 1, &set, 0, nullptr);
+        if (bindless) {
+            vkCmdBindDescriptorSets(cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, l.pipeline, nvnshader::kBindlessSet, 1, &bindless, 0, nullptr);
+            bound_compute_bindless_ = bindless;
+        }
+    }
     prof_gpu_mark("compute");
     if (crumbs_on_) {
         char label[64];
@@ -13555,6 +13682,17 @@ void Executor::profile_frame() {
                 f.set_alloc_ns / timed, f.set_update_ns / timed, f.set_bind_ns / timed, f.set1_skipped / frames,
                 f.pipe_lookups / frames, f.pipe_memo / frames, f.pipe_binds / frames, f.layout_memo / frames,
                 f.bindless_fast / frames, f.buffer_memo / frames, f.set0_skipped / frames);
+        NVN_LOG("pipelines by the state stamp (per frame): %.0f of %.0f lookups with no key built; compute binds "
+                "skipped %.0f\n", f.pso_fast / frames, f.pipe_lookups / frames, compute_binds_skipped_ / frames);
+        compute_binds_skipped_ = 0;
+        {
+            uint64_t calls = 0, direct = 0, waits = 0, wait_ns = 0;
+            cmd_thread_stats(&calls, &direct, &waits, &wait_ns);
+            if (calls)
+                NVN_LOG("command recording thread (per frame): %.0f calls made on it, %.0f made directly in order; the submit "
+                        "thread waited for it %.0f times, %.2f ms\n",
+                        calls / frames, direct / frames, waits / frames, wait_ns / 1e6 / frames);
+        }
         NVN_LOG("perfil fino memo de buffers (por frame, por qué no): no guardado %.0f, layout %.0f, envío %.0f, tabla de "
                 "copias %.0f, overlays %.0f, shaders %.0f, rango %.0f, copia caducada %.0f, c0/c2 %.0f, cantidad %.0f; no se "
                 "guardó por: espejo %.0f, SSBO escrito %.0f, otro %.0f\n",

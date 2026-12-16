@@ -1,5 +1,6 @@
 // Driver de Vulkan del sistema o del usuario (driver.h).
 #include "nnsdk/nvn/driver.h"
+#include "nnsdk/nvn/cmd_thread.h"
 
 #include <dlfcn.h>
 #include <link.h>
@@ -105,7 +106,10 @@ bool load(bool system) {
     return true;
 }
 
-void load_instance(VkInstance instance) { volkLoadInstance(instance); }
+void load_instance(VkInstance instance) {
+    volkLoadInstance(instance);
+    cmd_thread_install();  // (its wrappers over the vkCmd* entries just loaded)
+}
 
 void check() {
     if (!g_custom) return;
