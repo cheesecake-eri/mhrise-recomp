@@ -1960,6 +1960,7 @@ private:
         }
         // Changes with every insert, clear and invalidation (the draw's buffer memo: Executor::BufferMemo)
         uint64_t version() const { return version_; }
+        uint64_t epoch() const { return epoch_; }
         void insert(uint64_t address, uint64_t size, VkBuffer buffer, VkDeviceSize offset) {
             version_++;
             for (size_t i = slot(address, size), n = 0; n < kProbe; i = (i + 1) & (kSize - 1), n++) {
@@ -2011,11 +2012,25 @@ private:
     // as the draw before, and each one still walked ~5 buffers through all of that: most of the descriptors' 2.2 ms of
     // "buffers" a frame. Not for a draw whose shaders write storage buffers (that keeps its GPU writes per draw), nor in
     // the traced frame. <data>/no_buffer_memo (live): every draw as before.
+    // Checked by what each buffer actually came from, not by counters: the first version keyed on "no bind and no
+    // copy-table change since", and the game rebinds its uniform buffers and writes UpdateUniformBuffer before nearly
+    // every draw, so it never hit (0 a frame in the profile). Now each buffer of the last draw is kept with its source:
+    // a range of game memory already copied in this submit (still valid: the copy table checks its pages), an overlay
+    // (none moved or made since), or a block the executor builds (c0 / c2: its bytes compared). A draw whose bindings
+    // resolve to the same sources takes the buffers as they are.
+    struct MemoSource {
+        enum Kind : uint8_t { Copied, Overlay, Built, Zero } kind = Zero;
+        uint64_t address = 0, size = 0;
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceSize offset = 0;
+        uint64_t hash = 0;  // (Built: its bytes')
+    };
     struct BufferMemo {
         bool valid = false;
         const void* layout = nullptr;
         const ProgramStage* stages[kStages]{};
         uint64_t bindings = 0, copied = 0, overlays = 0, overlay_count = 0, epoch = 0;
+        std::vector<MemoSource> sources;
         std::vector<VkDescriptorBufferInfo> buffers;
         std::vector<VkWriteDescriptorSet> writes;
         std::vector<uint32_t> offsets;
@@ -9415,10 +9430,104 @@ void Executor::draw_unmoved(const cmd::Draw& in) {
     static const bool memo_off = NVN_FLAG("no_buffer_memo");
     const bool memo_ok = !memo_off && frame_ != trace_frame_ && !vigilar_nan_;
     bool memo_hit = false, memo_unsafe = false;
-    if (memo_ok && buffer_memo_.valid && buffer_memo_.layout == &l && buffer_memo_.bindings == bindings_gen_ &&
-        buffer_memo_.copied == copied_.version() && buffer_memo_.overlays == overlay_layout_gen_ &&
-        buffer_memo_.overlay_count == overlays_.size() && buffer_memo_.epoch == descriptor_epoch_ &&
-        std::equal(std::begin(buffer_memo_.stages), std::end(buffer_memo_.stages), std::begin(st_.stages))) {
+    static std::vector<MemoSource> memo_sources;  // (this draw's, kept as the memo if it can be)
+    memo_sources.clear();
+    // c2 (texture handles read as data) and c0 (the driver's SSBO sizes): built from the bindings, the same way for the
+    // memo's check and for the draw
+    auto build_handles = [&](int s) {
+        memset(handles_cbuf, 0, sizeof handles_cbuf);
+        const StageBindings& sbind = st_.bindings[s];
+        for (int k = 0; k < kMaxTextures; k++) {
+            const uint32_t tex = static_cast<uint32_t>(sbind.textures[k]);
+            const uint32_t smp = static_cast<uint32_t>(sbind.samplers[k]);
+            if (kTextureHandleBase + 8 * k + 4 <= sizeof handles_cbuf) memcpy(handles_cbuf + kTextureHandleBase + 8 * k, &tex, 4);
+            if (kSamplerHandleBase + 8 * k + 4 <= sizeof handles_cbuf) memcpy(handles_cbuf + kSamplerHandleBase + 8 * k, &smp, 4);
+            if (const uint64_t c = sbind.combined_textures[k]; c && separate_tables_) {  // la tabla baja
+                const uint32_t word = handle_texture_id(c) | handle_sampler_id(c) << 20;
+                memcpy(handles_cbuf + kLowTextureHandleBase + 8 * k, &word, 4);
+            }
+        }
+    };
+    auto build_driver = [&] {
+        if (graphics_driver_ready) return;
+        memset(graphics_driver, 0, sizeof graphics_driver);
+        for (int st = 0; st < kStages; st++)
+            for (int k = 0; k < kMaxStorage; k++) {
+                const BufferRange& sr = st_.bindings[st].storage[k];
+                uint32_t size = static_cast<uint32_t>(sr.size);
+                uint32_t at = kGraphicsStorageBase + kGraphicsStorageStride * st + 16 * k;
+                if (at + 12 > sizeof graphics_driver) continue;
+                memcpy(graphics_driver + at, &sr.address, 8);
+                memcpy(graphics_driver + at + 8, &size, 4);
+            }
+        graphics_driver_ready = true;
+    };
+    // The range a buffer resource of stage s reads now (0 when it's one the executor builds, or nothing)
+    auto bound_range = [&](int s, const Resource& r) {
+        BufferRange range{};
+        if (r.kind == Resource::StorageBuffer) {
+            const uint32_t base = kGraphicsStorageBase + kGraphicsStorageStride * s;
+            if (r.cbuf_index == 0 && r.cbuf_offset >= base && r.cbuf_offset < base + 16 * kMaxStorage)
+                range = st_.bindings[s].storage[(r.cbuf_offset - base) / 16];
+        } else {
+            int index = static_cast<int>(r.cbuf_index) - static_cast<int>(kUniformBankBase);
+            if (index >= 0 && index < kMaxUniforms) range = st_.bindings[s].uniforms[index];
+            if (r.cbuf_index == kShaderConstantsBank) range = {st_.stages[s]->constants, st_.stages[s]->constants_size};
+        }
+        return range;
+    };
+    // What a buffer resource copies: as the draw below works it out (the shader's used part of a uniform buffer)
+    auto copy_size = [&](int s, const Resource& r, uint64_t range_size) {
+        VkDeviceSize size = std::min<VkDeviceSize>(range_size ? range_size : 256,
+                                                   r.kind == Resource::UniformBuffer ? 65536 : kStagingChunk);
+        if (r.kind == Resource::UniformBuffer && r.cbuf_index < 18)
+            if (uint32_t used = st_.stages[s]->shader.constant_buffer_used[r.cbuf_index])
+                size = std::min<VkDeviceSize>(size, (used + 15) & ~15u);
+        return size;
+    };
+    auto memo_matches = [&]() -> bool {
+        const BufferMemo& m = buffer_memo_;
+        size_t k = 0;
+        for (int s = 0; s < kStages; s++) {
+            if (!st_.stages[s]) continue;
+            for (const Resource& r : st_.stages[s]->shader.resources) {
+                if (r.kind != Resource::UniformBuffer && r.kind != Resource::StorageBuffer) continue;
+                if (k >= m.sources.size()) return false;
+                const MemoSource& e = m.sources[k++];
+                if (e.kind == MemoSource::Built) {
+                    const uint8_t* now = nullptr;
+                    uint64_t whole = 0;
+                    if (r.kind == Resource::UniformBuffer && r.cbuf_index == kTextureHandleBank)
+                        build_handles(s), now = handles_cbuf, whole = sizeof handles_cbuf;
+                    else if (r.kind == Resource::UniformBuffer && r.cbuf_index == 0)
+                        build_driver(), now = graphics_driver, whole = sizeof graphics_driver;
+                    if (!now) return false;
+                    const size_t n = static_cast<size_t>(copy_size(s, r, whole));
+                    if (n != e.size ||
+                        std::hash<std::string_view>{}(std::string_view(reinterpret_cast<const char*>(now), n)) != e.hash)
+                        return false;
+                    continue;
+                }
+                const BufferRange range = bound_range(s, r);
+                if (e.kind == MemoSource::Zero) {
+                    if (range.address || range.size) return false;
+                    continue;
+                }
+                if (range.address != e.address || range.size != e.size) return false;
+                if (e.kind == MemoSource::Copied) {
+                    const auto* hit = copied_.find(range.address, copy_size(s, r, range.size));
+                    if (!hit || hit->first != e.buffer || hit->second != e.offset) return false;
+                }
+                // (Overlay: the same range, and no overlay made, moved or dropped since: the key below)
+            }
+        }
+        return k == m.sources.size();
+    };
+    if (memo_ok && buffer_memo_.valid && buffer_memo_.layout == &l && buffer_memo_.copied == copied_.epoch() &&
+        buffer_memo_.overlays == overlay_layout_gen_ && buffer_memo_.overlay_count == overlays_.size() &&
+        buffer_memo_.epoch == descriptor_epoch_ &&
+        std::equal(std::begin(buffer_memo_.stages), std::end(buffer_memo_.stages), std::begin(st_.stages)) &&
+        memo_matches()) {
         memo_hit = true;
         buffers.assign(buffer_memo_.buffers.begin(), buffer_memo_.buffers.end());
         writes.assign(buffer_memo_.writes.begin(), buffer_memo_.writes.end());
@@ -9464,40 +9573,15 @@ void Executor::draw_unmoved(const cmd::Draw& in) {
                     // c2 leído como datos: algunos shaders comprueban o combinan los handles (textura en
                     // 0x168 + 8·i, sampler separado en 0x568 + 8·i, y los combinan con OR). Con ceros
                     // tomaban el camino "sin textura" y el material salía negro.
-                    memset(handles_cbuf, 0, sizeof handles_cbuf);
-                    const StageBindings& sbind = st_.bindings[s];
-                    for (int k = 0; k < kMaxTextures; k++) {
-                        const uint32_t tex = static_cast<uint32_t>(sbind.textures[k]);
-                        const uint32_t smp = static_cast<uint32_t>(sbind.samplers[k]);
-                        if (kTextureHandleBase + 8 * k + 4 <= sizeof handles_cbuf)
-                            memcpy(handles_cbuf + kTextureHandleBase + 8 * k, &tex, 4);
-                        if (kSamplerHandleBase + 8 * k + 4 <= sizeof handles_cbuf)
-                            memcpy(handles_cbuf + kSamplerHandleBase + 8 * k, &smp, 4);
-                        if (const uint64_t c = sbind.combined_textures[k]; c && separate_tables_) {  // la tabla baja
-                            const uint32_t word = handle_texture_id(c) | handle_sampler_id(c) << 20;
-                            memcpy(handles_cbuf + kLowTextureHandleBase + 8 * k, &word, 4);
-                        }
-                    }
+                    build_handles(s);
                     src = handles_cbuf;
                     range.size = sizeof handles_cbuf;
                 }
                 if (r.cbuf_index == 0) {  // c0 del driver: tamaños de los SSBO (direcciones a 0, ver dispatch)
-                    if (!graphics_driver_ready) {
-                        memset(graphics_driver, 0, sizeof graphics_driver);
-                        // Direcciones reales: Eden calcula cada acceso como dirección − c0 (alineación 1) y
-                        // el buffer enlazado empieza en la dirección, así que da igual; y los shaders que
-                        // comprueban "puntero nulo" ven el buffer.
-                        for (int st = 0; st < kStages; st++)
-                            for (int k = 0; k < kMaxStorage; k++) {
-                                const BufferRange& sr = st_.bindings[st].storage[k];
-                                uint32_t size = static_cast<uint32_t>(sr.size);
-                                uint32_t at = kGraphicsStorageBase + kGraphicsStorageStride * st + 16 * k;
-                                if (at + 12 > sizeof graphics_driver) continue;
-                                memcpy(graphics_driver + at, &sr.address, 8);
-                                memcpy(graphics_driver + at + 8, &size, 4);
-                            }
-                        graphics_driver_ready = true;
-                    }
+                    // Direcciones reales: Eden calcula cada acceso como dirección − c0 (alineación 1) y el buffer
+                    // enlazado empieza en la dirección, así que da igual; y los shaders que comprueban "puntero nulo"
+                    // ven el buffer.
+                    build_driver();
                     src = graphics_driver;
                     range.size = sizeof graphics_driver;
                 }
@@ -9541,12 +9625,26 @@ void Executor::draw_unmoved(const cmd::Draw& in) {
             const Mirror* mir = !ov && from_game && r.kind == Resource::StorageBuffer && !r.is_written
                                     ? mirror(range.address, range.size, &mirror_offset, false)
                                     : nullptr;
+            // (where it came from, for the next draw's memo check)
+            MemoSource source;
+            if (src == handles_cbuf || src == graphics_driver) {
+                source.kind = MemoSource::Built;
+                source.size = size;  // (what's copied: the part the shader reads)
+                source.hash = std::hash<std::string_view>{}(std::string_view(static_cast<const char*>(src), static_cast<size_t>(size)));
+            } else if (!from_game) {
+                if (src) memo_unsafe = true;  // (some other block: not checked, so not kept)
+            } else {
+                source.address = range.address, source.size = range.size;
+            }
             if (ov) {
                 push_buffer(ov->buffer, ov_offset, size);
+                source.kind = MemoSource::Overlay;
             } else if (mir) {
                 push_buffer(mir->buffer, mirror_offset, range.size);
+                memo_unsafe = true;  // (a mirror is brought up to date when it's looked up: never skipped)
             } else if (const auto* hit = from_game ? copied_.find(range.address, size) : nullptr) {
                 push_buffer(hit->first, hit->second, size);  // ya copiado en este envío
+                source.kind = MemoSource::Copied, source.buffer = hit->first, source.offset = hit->second;
             } else {
                 if (from_game && size >= (4u << 20) && NVN_FLAG("measure_changes")) measure_changes(range.address, range.size);
                 Staging::Alloc a = staging_->alloc(size, r.kind == Resource::UniformBuffer ? ubo_align : ssbo_align);
@@ -9559,7 +9657,9 @@ void Executor::draw_unmoved(const cmd::Draw& in) {
                 note_copy(range.address, size, r.kind == Resource::StorageBuffer, s);
                 if (from_game) copied_.insert(range.address, size, a.buffer, a.offset);
                 push_buffer(a.buffer, a.offset, size);
+                if (from_game) source.kind = MemoSource::Copied, source.buffer = a.buffer, source.offset = a.offset;
             }
+            memo_sources.push_back(std::move(source));
             VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
             w.dstBinding = r.binding;
             w.descriptorCount = 1;
@@ -9577,7 +9677,8 @@ void Executor::draw_unmoved(const cmd::Draw& in) {
             m.layout = &l;
             std::copy(std::begin(st_.stages), std::end(st_.stages), std::begin(m.stages));
             m.bindings = bindings_gen_;
-            m.copied = copied_.version();
+            m.copied = copied_.epoch();
+            m.sources.swap(memo_sources);
             m.overlays = overlay_layout_gen_;
             m.overlay_count = overlays_.size();
             m.epoch = descriptor_epoch_;
