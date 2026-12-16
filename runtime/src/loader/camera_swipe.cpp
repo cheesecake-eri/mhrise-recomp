@@ -3,18 +3,21 @@
 // Before, a drag turned the camera through the right stick: its speed became a stick position, so a fast drag hit the
 // stick's edge (Swipe speed above that did nothing) and a slow one fell in the dead zone. Here the drag turns the
 // player camera by an angle, as gu-native's mouse camera writes MHGU's camera angles: the same drag always turns it
-// the same amount, Swipe speed scales it, and the game's own smoothing still eases the picture after it.
+// the same amount (about 92 degrees for a drag of the screen's height at 100 %, as gu-native's touch camera), Swipe
+// speed scales it, and the camera turns with the finger in the same frame (both the angle it heads for and the one it
+// is at, as gu-native writes both, so the game's easing adds no lag).
 //
 // The player camera (snow.CameraManager._RefPlayerCameraBehavior, a snow.camera.PlayerCamera) keeps where it wants to
 // look in _CameraParamIdeal._CameraEulerAngle, a vector of angles, and eases _CameraParamReal towards it. The script
-// adds the drag to that wanted angle before each frame's update. Which component is the turn across and which is up
-// and down, and which way each goes, isn't taken on trust: the script watches the game turn the camera by the right
-// stick the touch side sends (not the game's CameraInput._CameraOperation, whose x and y aren't the stick's across and
-// up: the first try learned up and down as the turn across from it) and learns both, so the camera options (reversed
-// axes) are followed as they are. Until it has seen an axis turned by the stick, a drag on that axis still goes through the stick (the first
-// drag of a session teaches it in a few frames); in menus, cutscenes and the other cameras (fixed, photo, drone...)
-// drags go to the stick, which the game then uses or ignores as it always did. If the game is seen to put the angle
-// back after it's written, the script gives up and the stick does it all.
+// adds the drag to that wanted angle, and to _CameraParamReal's, before each frame's update. Which component is the
+// turn across and which is up and down, and which way each goes, isn't taken on trust: the script watches the game turn
+// the camera by the right stick the touch side sends (not the game's CameraInput._CameraOperation, whose x and y aren't
+// the stick's across and up: the first try learned up and down as the turn across from it) and learns both, so the
+// camera options (reversed axes) are followed as they are. Until it has seen an axis turned by the stick, a drag on
+// that axis still goes through the stick (the first drag of a session teaches it in a few frames); in menus, cutscenes
+// and the other cameras (fixed, photo, drone...) drags go to the stick, which the game then uses or ignores as it
+// always did. If the game is seen to put the angle back after it's written, the script gives up and the stick does it
+// all.
 
 #include "loader/camera_swipe.h"
 
@@ -82,7 +85,8 @@ constexpr char kScript[] = R"lua(
 local take, set_direct, touch_stick = ...
 
 -- A drag of the screen's height turns the camera this far at 100 % Swipe speed (radians)
-local GAIN = 2.1
+-- (gu-native's touch camera: 1150 mouse counts a screen height at 0.08 degrees each, about 92 degrees)
+local GAIN = math.rad(92)
 local PITCH_LIMIT = 1.2     -- (how far up or down a drag takes it at most, unless the game's stick went further)
 local TAU = math.pi * 2
 
@@ -223,12 +227,14 @@ re.on_pre_application_entry("UpdateBehavior", function()
     local dx, dy = take()
     wrote = nil
     local changed = false
+    local turn_across, turn_up  -- {component, how far} for the smoothed angles too
     if learned.x and dx ~= 0 then
         local c = learned.x.component
         local before = component(angles, c)
         local delta = learned.x.sign * dx * GAIN * scale
         set_component(angles, c, scale > 1 and (before + delta + 180) % 360 - 180 or wrap(before + delta))
         wrote = {axis = "x", component = c, before = before, delta = delta}
+        turn_across = {c, delta}
         changed = true
     end
     if learned.y and dy ~= 0 then
@@ -240,6 +246,7 @@ re.on_pre_application_entry("UpdateBehavior", function()
         local a = math.max(low, math.min(high, before - learned.y.sign * dy * GAIN * scale))
         set_component(angles, c, a)
         wrote = wrote or {axis = "y", component = c, before = before, delta = a - before}
+        turn_up = {c, a - before, low, high}
         changed = true
     end
     if changed then
@@ -250,6 +257,24 @@ re.on_pre_application_entry("UpdateBehavior", function()
             return off()
         end
         say("first", "camera swipe turns the camera's angle directly")
+        -- And where the camera is now by the same turn, as gu-native's mouse camera does: the picture turns with the
+        -- finger in this frame, rather than being eased after it over several (the "slow" feel of the first build)
+        local real = field(camera, "_CameraParamReal")
+        local now = real and field(real, "_CameraEulerAngle")
+        if now then
+            if turn_across then
+                local c, d = turn_across[1], turn_across[2]
+                local b = component(now, c)
+                set_component(now, c, scale > 1 and (b + d + 180) % 360 - 180 or wrap(b + d))
+            end
+            if turn_up then
+                local c, d = turn_up[1], turn_up[2]
+                set_component(now, c, math.max(turn_up[3], math.min(turn_up[4], component(now, c) + d)))
+            end
+            if not pcall(real.set_field, real, "_CameraEulerAngle", now) then
+                say("real", "the camera's smoothed angle can't be written: the game eases it after the drag")
+            end
+        end
     end
     previous = {angles.x, angles.y, angles.z}
 end)

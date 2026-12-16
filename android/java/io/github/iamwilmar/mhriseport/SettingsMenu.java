@@ -1378,7 +1378,8 @@ final class SettingsMenu {
                     cfg.cameraSwipe = v != 0;
                     build();  // (the camera warning at the end of the page)
                 });
-        number(tr("Swipe speed", "滑动速度"), tr("How far the camera turns for the same drag.", "相同拖动距离对应的镜头转动幅度。"), 25, 300, 25, " %", () -> cfg.swipeSpeed,
+        number(tr("Swipe speed", "滑动速度"), tr("How far the camera turns for the same drag: at 100 %, about 90° for a drag of the screen's height (as gu-native).",
+                "相同拖动距离对应的镜头转动幅度：100% 时，拖动一个屏幕高度约转 90°（与 gu-native 相同）。"), 25, 500, 25, " %", () -> cfg.swipeSpeed,
                 v -> cfg.swipeSpeed = v);
         number(tr("Stick dead zone", "摇杆死区"),
                 tr("How far a touch stick moves from its centre before it counts.", "虚拟摇杆离开中心多远后开始响应。"), 0, 30, 1, " %",
