@@ -62,6 +62,8 @@
 #include "nnsdk/ini.h"
 #include "nnsdk/nvn/hud_parts.h"
 
+extern "C" int64_t nnosGetSystemTick();  // nnsdk/os.cpp: the game's 19.2 MHz tick
+
 namespace nvn {
 
 extern std::atomic<float> g_picture_aspect;  // (the shape the picture is shown at: picture_rect)
@@ -4348,7 +4350,7 @@ void Executor::apply(const Command& c) {
                     run_stamps_++;
                     slot.stamps.push_back({q, v.address, end ? stamp_extra_ : 0, end});
                 } else {
-                    asm volatile("mrs %0, cntvct_el0" : "=r"(report[1]));
+                    report[1] = static_cast<uint64_t>(nnosGetSystemTick());  // (the game's tick: os.cpp)
                     memcpy(reinterpret_cast<void*>(v.address), report, sizeof report);
                 }
                 if (frame_ == trace_frame_)

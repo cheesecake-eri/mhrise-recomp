@@ -1482,24 +1482,83 @@ void SetTlsValue(TlsSlot slot, uintptr_t value) {
     if (slot.inner < kTlsSlotCount) tls_table().values[slot.inner] = value;
 }
 
-// --- Tiempo: el contador virtual de ARM, igual que en la Switch (19.2 MHz en ambas) ---
+// --- Time: the Switch's tick, 19.2 MHz ---
+// On most phones the ARM virtual counter runs at 19.2 MHz as on the Switch, and cntfrq_el0 says so: the game gets the
+// counter as it is (the fast path). Some don't: on an Exynos (Mali-G78, issue #147) the game's clock ran 138 times slower
+// than real time (its frame limiter waited 4.6 s for a 33 ms frame), because the counter and cntfrq_el0 disagree, or
+// one of them isn't 19.2 MHz (and games take the Switch's rate for granted in places). So once, at the first tick, the
+// counter is measured against CLOCK_MONOTONIC_RAW over 20 ms; unless both it and cntfrq_el0 are 19.2 MHz (within 1 %),
+// the tick is made from CLOCK_MONOTONIC at exactly 19.2 MHz instead (a vDSO call: tens of nanoseconds). Both values go
+// to the log. <data>/tick_counter: always the counter (with cntfrq_el0), as before; <data>/tick_clock: always the
+// clock.
+namespace {
 
-Tick GetSystemTick() {
+constexpr int64_t kSwitchTickHz = 19'200'000;
+
+struct TickSource {
+    bool clock = false;  // made from CLOCK_MONOTONIC at 19.2 MHz
+    int64_t freq = kSwitchTickHz;
+};
+
+uint64_t read_counter() {
     uint64_t v;
     asm volatile("isb; mrs %0, cntvct_el0" : "=r"(v));
-    return Tick{static_cast<int64_t>(v)};
+    return v;
+}
+
+int64_t clock_ns(clockid_t id) {
+    timespec t;
+    clock_gettime(id, &t);
+    return static_cast<int64_t>(t.tv_sec) * 1'000'000'000 + t.tv_nsec;
+}
+
+const TickSource& tick_source() {
+    static const TickSource source = [] {
+        TickSource s;
+        uint64_t f;
+        asm volatile("mrs %0, cntfrq_el0" : "=r"(f));
+        const int64_t told = static_cast<int64_t>(f);
+        const int64_t a = clock_ns(CLOCK_MONOTONIC_RAW);
+        const uint64_t c0 = read_counter();
+        usleep(20'000);
+        const uint64_t c1 = read_counter();
+        const int64_t b = clock_ns(CLOCK_MONOTONIC_RAW);
+        const int64_t measured = b > a ? static_cast<int64_t>(static_cast<double>(c1 - c0) * 1e9 / static_cast<double>(b - a) + 0.5) : 0;
+        auto near = [](int64_t x, int64_t y) { return x > 0 && std::llabs(x - y) * 100 <= y; };
+        const bool counter_ok = near(told, kSwitchTickHz) && near(measured, kSwitchTickHz);
+        const bool force_counter = NVN_FLAG("tick_counter"), force_clock = NVN_FLAG("tick_clock");
+        s.clock = force_clock || (!force_counter && !counter_ok);
+        s.freq = s.clock ? kSwitchTickHz : told;
+        printf("[os] tick: cntfrq_el0 %lld Hz, counter measured %lld Hz: %s%s\n", static_cast<long long>(told),
+               static_cast<long long>(measured), s.clock ? "19.2 MHz from CLOCK_MONOTONIC" : "the counter, as it is",
+               force_clock ? " (tick_clock)" : force_counter ? " (tick_counter)" : "");
+        return s;
+    }();
+    return source;
+}
+
+int64_t clock_tick() {
+    const int64_t ns = clock_ns(CLOCK_MONOTONIC);
+    return ns / 625 * 12 + ns % 625 * 12 / 625;  // x 19.2e6 / 1e9 = x 12 / 625, without overflow
+}
+
+}  // namespace
+
+Tick GetSystemTick() {
+    if (tick_source().clock) return Tick{clock_tick()};
+    return Tick{static_cast<int64_t>(read_counter())};
 }
 // El SDK lee CNTPCT_EL0 entre barreras; en Android EL0 solo puede leer el virtual (mismo ritmo).
 Tick GetSystemTickOrdered() {
+    if (tick_source().clock) {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        return Tick{clock_tick()};
+    }
     uint64_t v;
     asm volatile("dsb ish; isb; mrs %0, cntvct_el0; isb" : "=r"(v)::"memory");
     return Tick{static_cast<int64_t>(v)};
 }
-int64_t GetSystemTickFrequency() {
-    uint64_t f;
-    asm volatile("mrs %0, cntfrq_el0" : "=r"(f));
-    return static_cast<int64_t>(f);
-}
+int64_t GetSystemTickFrequency() { return tick_source().freq; }
 TimeSpan ConvertToTimeSpan(Tick tick) {
     __int128 ns = static_cast<__int128>(tick.value) * 1'000'000'000 / GetSystemTickFrequency();
     return TimeSpan{static_cast<int64_t>(ns)};

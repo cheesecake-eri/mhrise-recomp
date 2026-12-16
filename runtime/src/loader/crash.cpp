@@ -56,6 +56,24 @@ void on_crash(int sig, siginfo_t* info, void* ctx) {
     fprintf(out, "pc %s\nlr %s\n", describe_addr(mc.pc).c_str(), describe_addr(mc.regs[30]).c_str());
     for (int r = 0; r < 29; r++) fprintf(out, "x%-2d %016llx%s", r, mc.regs[r], r % 4 == 3 ? "\n" : "  ");
     fprintf(out, "\nfp  %016llx  sp  %016llx\n", mc.regs[29], mc.sp);
+    // The code around pc and before lr, as instruction words (enough to disassemble a report without the game's files:
+    // what the crashing instruction reads and where its registers came from), and the top of the stack.
+    auto words = [out](const char* name, uint64_t from, int count) {
+        from &= ~uint64_t{3};
+        if (!readable(from) || !readable(from + 4 * count - 4)) return;
+        fprintf(out, "%s %s:", name, describe_addr(from).c_str());
+        const auto* w = reinterpret_cast<const uint32_t*>(from);
+        for (int k = 0; k < count; k++) fprintf(out, "%s%08x", k % 8 ? " " : "\n  ", w[k]);
+        fprintf(out, "\n");
+    };
+    words("código antes y en pc, desde", mc.pc - 4 * 24, 32);
+    words("código antes de lr, desde", mc.regs[30] - 4 * 16, 16);
+    if (!(mc.sp & 7) && readable(mc.sp) && readable(mc.sp + 8 * 32 - 8)) {
+        fprintf(out, "pila desde sp:");
+        const auto* q = reinterpret_cast<const uint64_t*>(mc.sp);
+        for (int k = 0; k < 32; k++) fprintf(out, "%s%016llx", k % 4 ? " " : "\n  ", static_cast<unsigned long long>(q[k]));
+        fprintf(out, "\n");
+    }
     dump_recent_stubs(out);
     fprintf(out, "Backtrace (cadena de x29):\n");
     uint64_t fp = mc.regs[29];
