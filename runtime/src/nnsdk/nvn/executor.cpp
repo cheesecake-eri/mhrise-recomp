@@ -1664,7 +1664,8 @@ private:
     VkPipelineLayout bound_compute_layout_ = VK_NULL_HANDLE;
     VkDescriptorSet bound_compute_bindless_ = VK_NULL_HANDLE;
     bool compute_skip_ = true;
-    uint64_t compute_binds_skipped_ = 0;
+    bool mirror_memo_ = true;  // <data>/no_mirror_memo: a draw reading a mirror is never memoized, as before
+    uint64_t compute_binds_skipped_ = 0, prof_all_from_ = 0;
     void unbind_compute() {
         bound_compute_ = VK_NULL_HANDLE;
         bound_compute_layout_ = VK_NULL_HANDLE;
@@ -2069,7 +2070,8 @@ private:
     // (none moved or made since), or a block the executor builds (c0 / c2: its bytes compared). A draw whose bindings
     // resolve to the same sources takes the buffers as they are.
     struct MemoSource {
-        enum Kind : uint8_t { Copied, Overlay, Built, Zero } kind = Zero;
+        // MirrorRead: a mirror this submit already brought up to date (buffer: the copy bound; offset: where in it)
+        enum Kind : uint8_t { Copied, Overlay, Built, Zero, MirrorRead } kind = Zero;
         uint64_t address = 0, size = 0;
         VkBuffer buffer = VK_NULL_HANDLE;
         VkDeviceSize offset = 0;
@@ -2313,6 +2315,23 @@ private:
     };
     // The GPU's writes inside a mirror, copied over it (after the game's pages): see mirror().
     bool mirror_gpu_parts(Mirror& m, uint64_t base, VkBuffer dst, bool cpu_copied);
+    // The mirror holding address..+size already checked in this submit (nullptr: none), with no lookup's side effects
+    Mirror* checked_mirror(uint64_t address, uint64_t size, VkDeviceSize* offset) {
+        auto it = mirrors_.upper_bound(address);
+        if (it == mirrors_.begin()) return nullptr;
+        --it;
+        if (address + size > it->first + it->second.size || it->second.checked != submit_index_) return nullptr;
+        *offset = address - it->first;
+        return &it->second;
+    }
+    // What a lookup of an already checked mirror marks: read by this frame and submit (so it's kept, and a direct
+    // mirror's copy isn't rewritten under it)
+    void touch_mirror(Mirror& m) {
+        m.used_frame = frame_;
+        m.used_submit = submitted_.load(std::memory_order_relaxed) + 1;
+        m.unread = mirror_batch_;
+        if (m.direct) m.version_submit[m.cur] = m.used_submit;
+    }
     uint64_t prof_mirror_gpu_parts_ = 0;
     static constexpr uint64_t kMirrorMin = 1ull << 20, kMirrorPage = 64ull << 10, kMirrorBudget = 384ull << 20;
     std::map<uint64_t, Mirror> mirrors_;  // por dirección de inicio
@@ -2666,12 +2685,8 @@ private:
     // Frame trazado: el que sigue a la aparición de <datos>/trazar (se borra al verlo); ninguno si no.
     uint64_t trace_frame_ = UINT64_MAX;
     int traced_draws_ = 0;
-    // The HUD probe (mhr.ini hud_probe_hide = "12-20,33"): the draws of each frame are numbered in the order they are
-    // issued, the trace (<data>/trazar) prints each one's number, and the draws listed here are not drawn. Hiding a
-    // range and looking at the screen says which element those draws are; see docs/hud-probe.md.
-    std::vector<std::pair<uint32_t, uint32_t>> probe_hide_;
+    // The draws of each frame are numbered in the order they are issued: the trace (<data>/trazar) prints each one's
     uint32_t probe_index_ = 0;
-    uint32_t probe_tail_skip_ = 0, probe_tail_count_ = 0;
     // The HUD layout (hud_parts.h): the pieces the player moved, from mhr.ini, and the element moved for the draw
     // under way (put back as the draw ends, so the game's own value is what the next draw starts from)
     std::vector<hud::Piece> hud_pieces_;
@@ -2702,7 +2717,7 @@ private:
     void move_hud_element(const cmd::Draw& d);
     void restore_hud_element();
     void load_hud_layout(const nnsdk::ini::Values& values);
-    void refresh_probe_hide();
+    void refresh_live_ini();
     // Perfil: tiempo total en run() (incluye la espera a la GPU) y en las esperas a la GPU.
     uint64_t prof_run_us_ = 0, prof_gpu_wait_us_ = 0, prof_submits_ = 0, prof_draws_ = 0;
     // Los tramos de cada draw (~12 relojes por draw) solo se miden en uno de cada kProfileEvery frames; el log
@@ -2832,7 +2847,7 @@ public:
     uint64_t frame_ = 0;
     // The HUD probe's counters, read when a frame ends: draws issued this frame, last frame's total (for counting back
     // from the end), and how many were left out
-    uint32_t probe_draw_ = 0, probe_total_ = 0, probe_hidden_ = 0;
+    uint32_t probe_draw_ = 0;
     void end_hud_frame();  // (the HUD layout, hud_parts.h)
     uint64_t frame_run_ns_ = 0;  // los envíos de este frame (para g_drop_stats al presentar)
     int64_t game_gpu_ns() const { return frame_gpu_ns_.load(std::memory_order_relaxed); }
@@ -3986,6 +4001,7 @@ void Executor::read_flags() {
     memo_layout_ = !NVN_FLAG("no_layout_memo");
     pso_stamp_on_ = !NVN_FLAG("no_pso_stamp");
     compute_skip_ = !NVN_FLAG("no_compute_skip");
+    mirror_memo_ = !NVN_FLAG("no_mirror_memo");
     buffer_cache_.watch = NVN_FLAG("watch_vertices");
     buffer_cache_.front = !NVN_FLAG("no_vertex_front");
     watch_overlays_ = NVN_FLAG("watch_overlays");
@@ -8639,35 +8655,8 @@ void Executor::end_hud_frame() {
     hud_drawn_.clear();
 }
 
-// mhr.ini hud_probe_hide: draw numbers or ranges ("12-20,33") to leave out, live (read every 30 frames)
-void Executor::refresh_probe_hide() {
-    probe_hide_.clear();
-    const auto values = nnsdk::ini::read();
-    const auto tail = values.find("hud_probe_tail");  // "skip,count": counted back from the frame's last draw
-    unsigned skip = 0, count = 0;
-    if (tail != values.end()) sscanf(tail->second.c_str(), "%u,%u", &skip, &count);
-    if (skip != probe_tail_skip_ || count != probe_tail_count_)
-        NVN_LOG("HUD probe: hiding %u draws, %u back from the last (the last frame had %u draws)\n", count, skip, probe_total_);
-    probe_tail_skip_ = skip;
-    probe_tail_count_ = count;
-    load_hud_layout(values);
-    const auto it = values.find("hud_probe_hide");
-    if (it == values.end()) return;
-    const char* text = it->second.c_str();
-    while (*text) {
-        char* end = nullptr;
-        const unsigned long first = strtoul(text, &end, 10);
-        if (end == text) break;
-        unsigned long last = first;
-        if (*end == '-') {
-            text = end + 1;
-            last = strtoul(text, &end, 10);
-        }
-        probe_hide_.emplace_back(static_cast<uint32_t>(first), static_cast<uint32_t>(last));
-        text = end;
-        while (*text == ',' || *text == ' ') ++text;
-    }
-}
+// What mhr.ini changes live (read every 30 frames): the HUD layout
+void Executor::refresh_live_ini() { load_hud_layout(nnsdk::ini::read()); }
 
 // DEPURACIÓN: el valor de una variable de traza. Un fichero <datos>/<VARIABLE> con el valor la pone en vivo, sin
 // reiniciar (se lee una vez por frame trazado); si no hay fichero, la del entorno.
@@ -9479,19 +9468,6 @@ void Executor::draw_unmoved(const cmd::Draw& in) {
     VkPipeline p = pipeline(d, rp_, l, rp_color_count_, rp_samples_);
     st_.color.blend_enable = saved_blend;
     st_.depth_stencil = saved_depth;
-    for (const auto& range : probe_hide_) {
-        if (probe_index_ >= range.first && probe_index_ <= range.second) {  // (the HUD probe: not drawn)
-            probe_hidden_++;
-            return;
-        }
-    }
-    if (probe_tail_count_ && probe_total_ > probe_index_) {
-        const uint32_t from_end = probe_total_ - 1 - probe_index_;  // 0 is the last draw of the last frame
-        if (from_end >= probe_tail_skip_ && from_end < probe_tail_skip_ + probe_tail_count_) {
-            probe_hidden_++;
-            return;
-        }
-    }
     if (!p) {
         skip_draw(7);  // (pipeline)
         return;
@@ -9632,6 +9608,11 @@ void Executor::draw_unmoved(const cmd::Draw& in) {
                     const auto* hit = copied_.find(range.address, copy_size(s, r, range.size));
                     if (!hit || hit->first != e.buffer || hit->second != e.offset) return memo_mismatch = 7, false;
                 }
+                if (e.kind == MemoSource::MirrorRead) {  // (still checked this submit, the same copy bound, the same place)
+                    VkDeviceSize at = 0;
+                    const Mirror* mir = checked_mirror(range.address, range.size, &at);
+                    if (!mir || mir->buffer != e.buffer || at != e.offset) return memo_mismatch = 7, false;
+                }
                 // (Overlay: the same range, and no overlay made, moved or dropped since: the key below)
             }
         }
@@ -9653,6 +9634,11 @@ void Executor::draw_unmoved(const cmd::Draw& in) {
         dynamic_offsets.assign(buffer_memo_.offsets.begin(), buffer_memo_.offsets.end());
         contents.assign(buffer_memo_.contents.begin(), buffer_memo_.contents.end());
         for (size_t k = 0; k < writes.size(); k++) writes[k].pBufferInfo = &buffers[k];  // (one buffer per write, in order)
+        for (const MemoSource& e : buffer_memo_.sources)  // (the mirrors it reads: marked read, as a lookup does)
+            if (e.kind == MemoSource::MirrorRead) {
+                VkDeviceSize at = 0;
+                if (Mirror* mir = checked_mirror(e.address, e.size, &at)) touch_mirror(*mir);
+            }
         if (prof_timing_) fine_.buffer_memo++;
     }
     for (int s = 0; s < kStages && !memo_hit; s++) {
@@ -9760,7 +9746,10 @@ void Executor::draw_unmoved(const cmd::Draw& in) {
                 source.kind = MemoSource::Overlay;
             } else if (mir) {
                 push_buffer(mir->buffer, mirror_offset, range.size);
-                memo_unsafe = true, memo_unsafe_why = 10;  // (a mirror is brought up to date when it's looked up: never skipped)
+                // (brought up to date once per submit, by the lookup just made: the next draw's memo may reuse it while
+                // it's still this submit's checked copy, unless <data>/no_mirror_memo)
+                if (mirror_memo_) source.kind = MemoSource::MirrorRead, source.buffer = mir->buffer, source.offset = mirror_offset;
+                else memo_unsafe = true, memo_unsafe_why = 10;
             } else if (const auto* hit = from_game ? copied_.find(range.address, size) : nullptr) {
                 push_buffer(hit->first, hit->second, size);  // ya copiado en este envío
                 source.kind = MemoSource::Copied, source.buffer = hit->first, source.offset = hit->second;
@@ -13682,8 +13671,11 @@ void Executor::profile_frame() {
                 f.set_alloc_ns / timed, f.set_update_ns / timed, f.set_bind_ns / timed, f.set1_skipped / frames,
                 f.pipe_lookups / frames, f.pipe_memo / frames, f.pipe_binds / frames, f.layout_memo / frames,
                 f.bindless_fast / frames, f.buffer_memo / frames, f.set0_skipped / frames);
+        // (these two count every frame, not only the timed ones: per frame since the last profile)
+        const double all_frames = static_cast<double>(std::max<uint64_t>(frame_ - prof_all_from_, 1));
+        prof_all_from_ = frame_;
         NVN_LOG("pipelines by the state stamp (per frame): %.0f of %.0f lookups with no key built; compute binds "
-                "skipped %.0f\n", f.pso_fast / frames, f.pipe_lookups / frames, compute_binds_skipped_ / frames);
+                "skipped %.0f\n", f.pso_fast / frames, f.pipe_lookups / frames, compute_binds_skipped_ / all_frames);
         compute_binds_skipped_ = 0;
         {
             uint64_t calls = 0, direct = 0, waits = 0, wait_ns = 0;
@@ -13691,7 +13683,7 @@ void Executor::profile_frame() {
             if (calls)
                 NVN_LOG("command recording thread (per frame): %.0f calls made on it, %.0f made directly in order; the submit "
                         "thread waited for it %.0f times, %.2f ms\n",
-                        calls / frames, direct / frames, waits / frames, wait_ns / 1e6 / frames);
+                        calls / all_frames, direct / all_frames, waits / all_frames, wait_ns / 1e6 / all_frames);
         }
         NVN_LOG("perfil fino memo de buffers (por frame, por qué no): no guardado %.0f, layout %.0f, envío %.0f, tabla de "
                 "copias %.0f, overlays %.0f, shaders %.0f, rango %.0f, copia caducada %.0f, c0/c2 %.0f, cantidad %.0f; no se "
@@ -13817,7 +13809,7 @@ void Executor::dump_frame(Texture* presented) {
         NVN_LOG("traza del frame %llu (pedida por el detector)\n", static_cast<unsigned long long>(trace_frame_));
     }
     if (frame_ % 30 == 0) {  // ¿piden una traza?
-        refresh_probe_hide();
+        refresh_live_ini();
         const char* data = getenv("NIER_DATA");
         std::string flag = std::string(data ? data : "/sdcard/NieR") + "/trazar";
         const bool lequal = access((std::string(data ? data : "/sdcard/NieR") + "/profundidad_lequal").c_str(), F_OK) == 0;
@@ -14127,10 +14119,6 @@ void next_frame() {
     note_max(g_drop_stats.run_max_ns, g_executor.frame_run_ns_);
     g_last_frame_run_ns.store(g_executor.frame_run_ns_, std::memory_order_relaxed);
     g_executor.frame_run_ns_ = 0;
-    if (g_executor.probe_hidden_ && g_executor.frame_ % 120 == 0)
-        NVN_LOG("HUD probe: hid %u of %u draws this frame\n", g_executor.probe_hidden_, g_executor.probe_draw_);
-    g_executor.probe_hidden_ = 0;
-    g_executor.probe_total_ = g_executor.probe_draw_;
     g_executor.end_hud_frame();
     g_executor.probe_draw_ = 0;
     g_executor.frame_++;

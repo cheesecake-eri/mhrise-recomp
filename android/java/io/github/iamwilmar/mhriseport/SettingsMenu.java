@@ -191,22 +191,6 @@ final class SettingsMenu {
         }
     }
 
-    // mhr.ini hud_probe_tail = "skip,count" (see docs/hud-probe.md)
-    private int tailValue(int index) {
-        String v = ini.get("hud_probe_tail");
-        if (v == null) return 0;
-        try {
-            return Integer.parseInt(v.split(",")[index].trim());
-        } catch (NumberFormatException | ArrayIndexOutOfBoundsException e) {
-            return 0;
-        }
-    }
-
-    private void setTail(int skip, int count) {
-        ini.set("hud_probe_hide", null);  // (the older absolute setting: it would keep hiding its draws)
-        ini.set("hud_probe_tail", count <= 0 ? null : skip + "," + count);
-    }
-
     private HudLayout hudLayout;
 
     private void buildDisplay() {
@@ -709,6 +693,29 @@ final class SettingsMenu {
     }
 
     private void buildPerformance() {
+        header(tr("CPU work", "CPU 负载"));
+        flag(tr("Record GPU commands on their own thread", "在独立线程录制 GPU 命令"),
+                tr("The game's submit thread only queues the Vulkan calls, and a second thread records them, in the same order: "
+                        + "less time on the thread the frame waits for. On by default: turn it off if the game crashes or glitches "
+                        + "with it. Applies at once.",
+                        "游戏的提交线程只把 Vulkan 调用排队，由另一个线程按同样顺序录制，减少每帧要等待的线程耗时。默认开启；若崩溃或画面异常可关闭。立即生效。"),
+                "no_cmd_thread", true);
+        flag(tr("Reuse the last pipeline", "复用上一个管线"),
+                tr("When nothing that makes up a draw's GPU pipeline changed since the last draw, it's reused without looking it up "
+                        + "again. On by default: turn it off if graphics glitch with it. Applies at once.",
+                        "若自上次绘制以来构成管线的状态没有变化，直接复用而不重新查找。默认开启；若画面异常可关闭。立即生效。"),
+                "no_pso_stamp", true);
+        flag(tr("Skip repeated compute binds", "跳过重复的计算绑定"),
+                tr("A compute pass that uses what the last one already bound doesn't bind it again. On by default: turn it off if "
+                        + "graphics glitch with it. Applies at once.",
+                        "计算任务若与上一个使用相同的管线与资源，不再重复绑定。默认开启；若画面异常可关闭。立即生效。"),
+                "no_compute_skip", true);
+        flag(tr("Reuse buffers read from mirrors", "复用镜像缓冲区绑定"),
+                tr("Draws in a row that read the same large game buffers (already copied to the GPU this frame) reuse the last "
+                        + "draw's buffer bindings instead of building them again. On by default: turn it off if models flicker or "
+                        + "look wrong with it. Applies at once.",
+                        "连续读取同一批大型游戏缓冲区（本帧已复制到 GPU）的绘制，复用上一次的缓冲区绑定。默认开启；若模型闪烁或异常可关闭。立即生效。"),
+                "no_mirror_memo", true);
         header(tr("GPU work", "GPU 负载"));
         flag(tr("Skip empty GPU barriers", "跳过空 GPU 屏障"),
                 tr("About half of the GPU's full stops in a frame come right after another one with nothing in between, and "
@@ -1155,15 +1162,6 @@ final class SettingsMenu {
                         "告诉 GPU 驱动每个纹理会以哪些格式读取，使其能在内存中保持压缩（Adreno 的 UBWC、Mali 的 AFBC），可能降低 GPU 耗时。"
                         + "默认开启；关闭即旧方式，可用于对比 GPU 耗时。下次启动生效。"),
                 "no_format_lists", true);
-        header(tr("HUD probe", "HUD 探测"));
-        note(tr("For mapping the game's HUD: leaves out a run of the frame's draws so you can see what disappears. "
-                + "Take a trace (the capture button) to see what each numbered draw is. Needs the HUD on screen.",
-                "用于定位游戏 HUD：不绘制每帧中的一段绘制调用，观察哪些画面元素消失。通过截取跟踪（截图按钮）可查看每个编号的绘制内容。需要屏幕上显示 HUD。"));
-        number(tr("Skip the last draws", "跳过末尾绘制数"), tr("How many of the frame's last draws to keep drawn before the run that is left out. The HUD is drawn "
-                + "at the very end of the frame, so start at 0.", "在被隐藏的区间之前，保留绘制的末尾绘制数量。HUD 在每帧的最后绘制，所以从 0 开始。"),
-                0, 1995, 5, "", () -> tailValue(0), v -> setTail(v, tailValue(1)));
-        number(tr("Hide how many", "隐藏数量"), tr("How many draws in a row to leave out, counted back from there. 0 turns the probe off.", "从该处向前连续隐藏的绘制数量。0 为关闭。"),
-                0, 60, 1, "", () -> tailValue(1), v -> setTail(tailValue(0), v));
         header(tr("Log", "日志"));
         flag(tr("Detailed log", "详细日志"),
                 tr("Writes much more to log.txt (every draw's state, textures…). Slower: only for a report.", "将每次绘制的状态、纹理等写入 log.txt，会降低性能。仅建议在收集报告时开启。"),
