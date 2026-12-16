@@ -22,7 +22,23 @@ final class PcLooseMod {
     static int updated;  // files of the last convert() whose class CRCs were put to the Switch game's
     static int unmatched;  // classes in them the Switch game's files nearby don't have
 
+    // Files of the last select() left out, by kind (.jmap.17 → 3): no converter for them yet
+    static final Map<String, Integer> unconverted = new TreeMap<>();
+
+    static String unconvertedNote() {
+        if (unconverted.isEmpty()) return "";
+        int n = 0;
+        List<String> kinds = new ArrayList<>();
+        for (Map.Entry<String, Integer> e : unconverted.entrySet()) {
+            n += e.getValue();
+            kinds.add(e.getKey() + " ×" + e.getValue());
+        }
+        return " (" + n + " file" + (n == 1 ? "" : "s") + " left out, no converter for them yet: "
+                + String.join(", ", kinds) + ")";
+    }
+
     static Map<String, File> select(Map<String, File> files) throws IOException {
+        unconverted.clear();
         String root = null;
         Map<String, File> selected = new TreeMap<>();
         Map<String, String> alternates = new LinkedHashMap<>();
@@ -53,11 +69,19 @@ final class PcLooseMod {
                 alternates.put(rel, active);
                 continue;
             }
-            if (!SHARED.matcher(rel).matches() && !rel.endsWith(".tex.28") && !rel.endsWith(".dds"))
-                throw new IOException("PC resource needs a separate converter: " + path);
+            if (!SHARED.matcher(rel).matches() && !rel.endsWith(".tex.28") && !rel.endsWith(".dds")) {
+                // (no converter for this kind yet: left out and said, rather than the whole mod refused - a monster
+                // mod brings hundreds of files, and the rest may still do)
+                String kind = rel.substring(rel.lastIndexOf('/') + 1);
+                kind = kind.indexOf('.') >= 0 ? kind.substring(kind.indexOf('.')) : kind;
+                unconverted.merge(kind, 1, Integer::sum);
+                continue;
+            }
             if (selected.put(rel, entry.getValue()) != null)
                 throw new IOException("Duplicate PC resource: " + rel);
         }
+        if (root != null && selected.isEmpty() && !unconverted.isEmpty() && !nsw)
+            throw new IOException("none of its PC files can be converted yet" + unconvertedNote());
         if (root != null && (selected.isEmpty() || nsw))
             throw new IOException("Empty or mixed PC/Switch resource tree");
         for (Map.Entry<String, String> variant : alternates.entrySet())
@@ -72,6 +96,7 @@ final class PcLooseMod {
     }
 
     static int convert(Map<String, File> input, File romfs, File data, File work, File output) throws IOException {
+        ModFiles.step("Reading the game's own copies of the files the mod changes", 45, "READING GAME FILES");
         Set<Long> wanted = new HashSet<>();
         for (String rel : input.keySet())
             if (rel.endsWith(".tex.28")) {
@@ -147,8 +172,12 @@ final class PcLooseMod {
         }
         unmatched = missing.size();
         updated = 0;
+        int done = 0;
         for (Map.Entry<String, File> e : input.entrySet()) {
             String rel = e.getKey();
+            ++done;
+            ModFiles.step("Converting " + done + " of " + input.size() + ": " + rel.substring(rel.lastIndexOf('/') + 1),
+                    50 + 45 * done / input.size(), "CONVERT " + done + "/" + input.size());
             File file = e.getValue();
             if (rel.endsWith(".motfsm2.43") || rel.endsWith(".bnk.2.x64")) {
                 File converted = File.createTempFile("converted-", ".bin", work);
@@ -201,6 +230,7 @@ final class PcLooseMod {
         }
         if (result.isEmpty())
             throw new IOException("No installable PC resources");
+        ModFiles.step("Packing " + result.size() + " files for the Switch game", 96, "PACKING");
         RisePak.write(output, result);
         return result.size();
     }

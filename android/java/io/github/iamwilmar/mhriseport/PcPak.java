@@ -54,6 +54,7 @@ final class PcPak {
             entries.putAll(RisePak.entries(pak));
         if (entries.isEmpty())
             throw new IOException("the .pak is empty");
+        ModFiles.step("Naming the .pak's " + entries.size() + " files (the PC game's file list)", 16, "NAMING FILES");
         Map<Long, String> names = new HashMap<>();
         String streaming = STM + "streaming/";
         for (String path : paths(data)) {
@@ -71,10 +72,14 @@ final class PcPak {
         }
         Map<Long, File> unpacked = new LinkedHashMap<>();
         for (Map.Entry<Long, RisePak.Entry> e : entries.entrySet()) {
+            if (unpacked.size() % 20 == 0)
+                ModFiles.step("Unpacking the .pak: " + unpacked.size() + " of " + entries.size() + " files",
+                        18 + 22 * unpacked.size() / entries.size(), "UNPACK " + unpacked.size() + "/" + entries.size());
             File out = new File(work, "pak-" + unpacked.size());
             e.getValue().extract(out);
             unpacked.put(e.getKey(), out);
         }
+        ModFiles.step("Finding the names of the files the mod adds", 40, "FINDING NAMES");
         if (names.size() < entries.size())
             for (File file : unpacked.values())
                 for (String path : mentioned(file))

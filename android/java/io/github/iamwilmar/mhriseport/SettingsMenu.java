@@ -420,8 +420,11 @@ final class SettingsMenu {
         flag(tr("GPU usage", "GPU 占用率"), tr("How busy the GPU is. Only where the phone lets apps read it (many Adreno and MediaTek "
                 + "phones do; the others show N/A).", "GPU 的繁忙程度。许多 Adreno 和联发科设备允许读取；无法读取时显示 N/A。"), "no_hud_gpu", true);
         flag(tr("Memory", "内存"), tr("The game's own RAM, then the phone's used / total.", "显示游戏内存，以及设备已用和总内存。"), "no_hud_ram", true);
-        flag(tr("Heat", "发热"), tr("How close the phone is to slowing itself down from heat (Android's own measure, Android 12 and "
-                + "later): at 100 % it throttles hard. Yellow from 80 %, red from 95 %.", "Android 12 及以上显示系统热压力。80% 起为黄色，95% 起为红色，达到 100% 时会明显降频。"), "no_hud_heat", true);
+        flag(tr("Temperature", "温度"), tr("The chip's temperature (its hottest CPU or GPU sensor), as Peanuts Native shows it: yellow "
+                + "from 70 °C, red from 80. Phones that hide those sensors show the battery's (TEMP … BATT: yellow from 42, red from "
+                + "46), and failing that how close the phone is to slowing itself down from heat (HEAT, Android 12 and later).",
+                "芯片温度（CPU 或 GPU 最热的传感器），与 Peanuts Native 相同：70 °C 起为黄色，80 °C 起为红色。无法读取这些传感器的设备显示电池温度"
+                + "（TEMP … BATT：42 °C 起黄色，46 °C 起红色），再不行则显示系统热压力（HEAT，Android 12 及以上）。"), "no_hud_heat", true);
         flag(tr("Shaders building", "正在编译着色器"), tr("Pipelines being made in the background, shown only while there are some: a new effect or "
                 + "area is being prepared, and short hitches then are that.", "仅在后台构建管线时显示其数量：表示正在准备新区域或特效，此时可能出现短暂停顿。"), "no_hud_shaders", true);
     }

@@ -89,7 +89,7 @@ final class ModFiles {
         return deleteTree(m.dir);
     }
 
-    private static boolean deleteTree(File f) {
+    static boolean deleteTree(File f) {
         File[] kids = f.listFiles();
         if (kids != null)
             for (File k : kids) deleteTree(k);
@@ -209,7 +209,9 @@ final class ModFiles {
         File work = Files.createTempDirectory(mods.toPath(), ".import-").toFile();
         try {
             File archive = new File(work, "archive");
+            step("Copying " + filename, 1, "COPYING");
             Files.copy(source, archive.toPath());
+            step("Unpacking " + filename, 5, "UNPACKING");
             Map<String, File> files = ModArchive.unpack(archive, work);
             // A pack of mods (an archive of archives, as a Nexus collection or a shared folder comes, or several PC .pak
             // mods in folders of their own): each one its own
@@ -259,6 +261,14 @@ final class ModFiles {
     // patch .pak instead)
     static final Set<String> BUILT_IN_PLUGINS = new HashSet<>(Arrays.asList("risequestloader.dll", "firstnatives.dll"));
 
+    // An archive with only FirstNatives in it: nothing goes wrong, there's just nothing the port needs from it
+    static final class NothingToAdd extends IOException {
+        NothingToAdd() {
+            super("FirstNatives is built into the port: the files a mod adds go into the game's patch .pak when the mod "
+                    + "is added, where the game finds them. Add the mods that need it as they come");
+        }
+    }
+
     static boolean onlyBuiltInPlugins(Collection<String> names) {
         boolean any = false;
         for (String n : names) {
@@ -286,7 +296,32 @@ final class ModFiles {
         return note;
     }
 
-    static volatile File lastImported;  // (what the last import made: GameActivity says whether it needs a restart)
+    static volatile File lastImported;
+    // What a mod's import is doing now, for the screen while it runs (a big PC .pak takes minutes): null when idle;
+    // and how far along it is, 0..100, also drawn on the overlay as a bar (hud.cpp: import_progress)
+    static volatile String progress;
+    static volatile int percent = -1;
+
+    // A stage of the import: the words for the toast, how far along (0..100) and a short line for the overlay (its font
+    // has capitals and digits only)
+    static void step(String text, int at, String stage) {
+        progress = text;
+        if (at < percent && at >= 0 && percent >= 0 && text != null) at = percent;  // (never backwards)
+        percent = at;
+        try {
+            GameActivity.nativeImportProgress(at, stage == null ? "" : stage);
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
+
+    static void done() {
+        progress = null;
+        percent = -1;
+        try {
+            GameActivity.nativeImportProgress(-1, "");
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+    }  // (what the last import made: GameActivity says whether it needs a restart)
 
     static String installUnpacked(Map<String, File> files, String filename, File data, File work, String kind)
             throws IOException {
@@ -315,6 +350,7 @@ final class ModFiles {
                 throw new IOException("more than one .pak, not all PC ones. Add each Switch .pak as a mod of its own");
             if (!pcPaks.isEmpty())
                 try {
+                    step("Reading the PC .pak", 15, "READING PAK");
                     files.putAll(PcPak.unpack(pcPaks, data, work));
                 } catch (PcPak.Unknown e) {
                     if (kind == null) throw e;
@@ -353,6 +389,7 @@ final class ModFiles {
                 description += " (" + PcPrefabs.dropped + " PC prefab" + (PcPrefabs.dropped == 1 ? "" : "s")
                         + " left out: they don't work on the Switch" + (PcPrefabs.moved > 0 ? "; " + PcPrefabs.moved
                         + " model files moved to the folder the prefab named" : "") + ")";
+            description += PcLooseMod.unconvertedNote();
             if (PcLooseMod.unmatched > 0)
                 description += " (" + PcLooseMod.unmatched + " class versions not found in the Switch game: a weapon "
                         + "or prefab may not load)";
@@ -483,9 +520,7 @@ final class ModFiles {
             if (pak) throw new IOException("a .pak next to other mod folders. Add the .pak mod and the rest separately");
             if (questLoader) throw new IOException("Quest Loader, which the port has built in: add the quest mods themselves "
                     + "in Mods & cheats → Custom quests");
-            if (plugin && onlyBuiltInPlugins(files.keySet()))
-                throw new IOException("FirstNatives, which the port doesn't need: the files a mod adds go into the game's "
-                        + "patch .pak when the mod is added, where the game finds them. Add the mods themselves");
+            if (plugin && onlyBuiltInPlugins(files.keySet())) throw new NothingToAdd();
             if (json) throw new IOException("no mod folders, only .json files. Quests? Add them in Mods & cheats → Custom quests");
             if (plugin) throw new IOException("a REFramework plugin (.dll): Windows code, which can't run on Android");
             throw new IOException("No natives/STM, romfs, exefs, cheats or natives folder");

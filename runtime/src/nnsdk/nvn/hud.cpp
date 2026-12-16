@@ -17,6 +17,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <ctime>
+#include <pthread.h>
+#include <thread>
+#include <climits>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -27,6 +32,14 @@
 #include "nnsdk/nvn/shaders/spirv.h"
 #include "nnsdk/runtime.h"
 #include "nnsdk/ini.h"
+
+namespace nvn {
+// The hottest CPU / GPU thermal zone in °C (as Peanuts Native's overlay and the GE3 / MHS2 ports read it), by a thread
+// of its own every 2 s; INT_MIN where this phone doesn't let apps read any. And the battery's, the same way, for phones
+// that hide the chip's zones. Below.
+int soc_celsius();
+int battery_celsius();
+}  // namespace nvn
 
 namespace nvn::hud {
 namespace {
@@ -42,9 +55,13 @@ constexpr uint32_t kW = 44, kH = 26;       // en píxeles del swapchain (1920x10
 constexpr int32_t kX = 8, kY = 8;          // esquina superior izquierda
 constexpr uint32_t kRing = 12;             // buffers: más que presentaciones en vuelo (3 reales + 3 de LSFG)
 // The overlay with its other lines: a box at most this big (scale-2 text, 12 x 20 pixels a character and a line)
-constexpr uint32_t kStatsW = 1024, kStatsH = 260;  // room for the biggest size and the horizontal strip
+constexpr uint32_t kStatsW = 1024, kStatsH = 320;  // room for the biggest size (with a mod import's two lines) and the horizontal strip
 constexpr int kStatsPad = 8, kStatsLines = 8;
-std::atomic<int> g_building{0};  // pipelines in the background threads (shader_queued / shader_done)
+std::atomic<int> g_building{0};
+// A mod being added: percent (-1 none) and its stage, set by import_progress from the app's import thread
+std::atomic<int> g_import{-1};
+std::mutex g_import_lock;
+char g_import_stage[32] = {};  // pipelines in the background threads (shader_queued / shader_done)
 // Fuente de 5x7: cada fila, 5 bits (el alto a la izquierda).
 struct Glyph {
     char c;
@@ -72,6 +89,9 @@ constexpr Glyph kFont[] = {
     {'V', {0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04}}, {'W', {0x11, 0x11, 0x11, 0x15, 0x15, 0x15, 0x0A}},
     {'X', {0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11}}, {'Y', {0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04}},
     {'Z', {0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F}},
+    {'[', {0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E}}, {']', {0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E}},
+    {'#', {0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F, 0x1F}},
+    {'^', {0x0C, 0x12, 0x12, 0x0C, 0x00, 0x00, 0x00}},  // ° (written as ^ in the overlay's text)
 };
 
 struct Rgba {
@@ -108,7 +128,9 @@ public:
         const bool stats = !NVN_FLAG("no_hud_frametime") || !NVN_FLAG("no_hud_cpu") || !NVN_FLAG("no_hud_gpu") || !NVN_FLAG("no_hud_ram") ||
                            !NVN_FLAG("no_hud_heat") || !NVN_FLAG("no_hud_shaders");
         refresh_config(now);
-        if (!hidden_ && stats) {
+        // (a mod being added shows its progress even with the overlay off: only that, then)
+        importing_only_ = g_import.load(std::memory_order_relaxed) >= 0 && (hidden_ || !stats);
+        if ((!hidden_ && stats) || importing_only_) {
             if (extent.width >= 2 * kX + 64 && extent.height >= 2 * kY + 32 &&
                 (!stats_buffers_.empty() || create(stats_buffers_, kStatsW, kStatsH))) {
                 sample(now);
@@ -485,7 +507,7 @@ private:
             char text[40];
             Rgba color;
         };
-        Line lines[kStatsLines];
+        Line lines[kStatsLines + 2];
         int n = 0;
         const int target = generated_.empty() ? 30 : 60;
         const Rgba fps_color = shown_ >= target - 1 ? kGood : shown_ >= target * 5 / 6 ? kWarn : kBad;
@@ -511,11 +533,22 @@ private:
             snprintf(lines[n].text, sizeof lines[n].text, "RAM %.1f GB  %.1f/%.1f", ram_app_, ram_used_, ram_total_);
             lines[n++].color = ram_total_ > 0 && ram_used_ > ram_total_ * 0.9f ? kWarn : kText;
         }
-        if (!NVN_FLAG("no_hud_heat")) {  // (Android's thermal headroom: 100 % is where it starts to throttle hard)
-            const float h = nvn::thermal_headroom();
-            if (h >= 0.0f) snprintf(lines[n].text, sizeof lines[n].text, "HEAT %d%%", static_cast<int>(h * 100.0f + 0.5f));
-            else snprintf(lines[n].text, sizeof lines[n].text, "HEAT N/A");
-            lines[n++].color = h >= 0.95f ? kBad : h >= 0.8f ? kWarn : h < 0.0f ? kDim : kText;
+        if (!NVN_FLAG("no_hud_heat")) {
+            // The chip's temperature (the hottest CPU / GPU zone): yellow from 70 °C, red from 80, as Peanuts Native and
+            // the GE3 / MHS2 ports. Where the phone hides those zones, the battery's (yellow 42, red 46), else Android's
+            // thermal headroom (100 % is where it starts to throttle hard).
+            if (const int c = nvn::soc_celsius(); c != INT_MIN) {
+                snprintf(lines[n].text, sizeof lines[n].text, "TEMP %d^C", c);
+                lines[n++].color = c >= 80 ? kBad : c >= 70 ? kWarn : kText;
+            } else if (const int b = nvn::battery_celsius(); b != INT_MIN) {
+                snprintf(lines[n].text, sizeof lines[n].text, "TEMP %d^C BATT", b);
+                lines[n++].color = b >= 46 ? kBad : b >= 42 ? kWarn : kText;
+            } else {
+                const float h = nvn::thermal_headroom();
+                if (h >= 0.0f) snprintf(lines[n].text, sizeof lines[n].text, "HEAT %d%%", static_cast<int>(h * 100.0f + 0.5f));
+                else snprintf(lines[n].text, sizeof lines[n].text, "TEMP N/A");
+                lines[n++].color = h >= 0.95f ? kBad : h >= 0.8f ? kWarn : h < 0.0f ? kDim : kText;
+            }
         }
         // Only while pipelines are being built (and 2 s after the last one, so a run of them doesn't blink the line on
         // and off): "SHADERS 0" the rest of the time said nothing
@@ -529,9 +562,25 @@ private:
                 lines[n++].color = building > 0 ? kWarn : kDim;
             }
         }
+        // A mod being added: its percent with a bar, and what it's doing
+        if (const int percent = g_import.load(std::memory_order_relaxed); percent >= 0) {
+            if (importing_only_) n = 0;
+            constexpr int kCells = 20;
+            const int full = std::min(kCells, percent * kCells / 100);
+            char bar[kCells + 1];
+            for (int k = 0; k < kCells; k++) bar[k] = k < full ? '#' : '-';
+            bar[kCells] = 0;
+            snprintf(lines[n].text, sizeof lines[n].text, "MOD %d%% [%s]", std::min(percent, 100), bar);
+            lines[n++].color = kWarn;
+            {
+                std::lock_guard<std::mutex> lock(g_import_lock);
+                snprintf(lines[n].text, sizeof lines[n].text, "%s", g_import_stage);
+            }
+            if (lines[n].text[0]) lines[n++].color = kText;
+        }
         // Debug → Detailed log or GPU breadcrumbs left on: the game runs at a third of its speed or less with either,
         // which looks like stutter and a low frame rate. Said here, so it isn't taken for the port being slow.
-        if (n < kStatsLines && (NVN_FLAG("verbose_log") || NVN_FLAG("breadcrumbs") || NVN_FLAG("breadcrumbs_compute") ||
+        if (n < kStatsLines + 2 && (NVN_FLAG("verbose_log") || NVN_FLAG("breadcrumbs") || NVN_FLAG("breadcrumbs_compute") ||
                                 NVN_FLAG("breadcrumbs_light"))) {
             snprintf(lines[n].text, sizeof lines[n].text, "DEBUG ON  SLOW");
             lines[n++].color = kBad;
@@ -539,7 +588,7 @@ private:
         const int cell = cell_;                  // pixels per font dot (1, 2 or 3)
         const int cw = 6 * cell, lh = 10 * cell;  // character advance, line height
         const int pad = kStatsPad * cell / 2;
-        int xs[kStatsLines] = {}, ys[kStatsLines] = {};
+        int xs[kStatsLines + 2] = {}, ys[kStatsLines + 2] = {};
         int w = 0, h = 0;
         if (horizontal_) {  // one row: items side by side, those that don't fit in the buffer are left out
             int x = pad, used = 0;
@@ -641,7 +690,8 @@ private:
     float ram_app_ = 0.0f, ram_used_ = 0.0f, ram_total_ = 0.0f;  // GB
     float frame_ms_ = 0.0f, low_fps_ = 0.0f;
     bool failed_ = false;
-    bool hidden_ = false, flag_ = false, flag_seen_ = false;  // the counter off; what no_fps said last
+    bool hidden_ = false, flag_ = false, flag_seen_ = false;
+    bool importing_only_ = false;  // the box only for a mod being added (the overlay itself off)  // the counter off; what no_fps said last
     std::deque<double> intervals_;          // ms entre frames reales (para el 1 % más lento, si vuelve a hacer falta)
     std::deque<int64_t> reals_, generated_;  // en el último segundo
     int64_t last_real_ = 0, text_at_ = 0;
@@ -655,9 +705,135 @@ Hud g_hud;
 void real_frame(int64_t now_ns) { g_hud.real_frame(now_ns); }
 void shader_queued() { g_building.fetch_add(1, std::memory_order_relaxed); }
 void shader_done() { g_building.fetch_sub(1, std::memory_order_relaxed); }
+void import_progress(int percent, const char* stage) {
+    {
+        std::lock_guard<std::mutex> lock(g_import_lock);
+        size_t n = 0;
+        // (the overlay's font: capitals, digits and a few marks; anything else becomes a space)
+        for (const char* p = stage ? stage : ""; *p && n + 1 < sizeof g_import_stage; p++) {
+            char c = *p;
+            if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+            const bool known = (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || strchr(".%/-:", c);
+            g_import_stage[n++] = known ? c : ' ';
+        }
+        g_import_stage[n] = 0;
+    }
+    g_import.store(percent < 0 ? -1 : std::min(percent, 100), std::memory_order_relaxed);
+}
 void generated_frame() { g_hud.generated_frame(); }
 void record(VkCommandBuffer cmd, VkImage image, VkExtent2D extent, VkFormat format) {
     g_hud.record(cmd, image, extent, format);
 }
 
 }  // namespace nvn::hud
+
+// ---- the overlay's TEMP line: /sys/class/thermal (the chip), /sys/class/power_supply (the battery) -----------------------
+// The zones whose type names a CPU or GPU sensor (Qualcomm cpu-1-0-usr / gpuss-0, MediaTek mtktscpu / soc_max / gpu,
+// Exynos and Tensor BIG / MID / LITTLE / G3D; not the skin, battery, charger, modem or trip points, nor a zone turned
+// off), found once; each read every 2 s and the hottest shown. A value over 1000 is millidegrees; 200 °C or more, or
+// below -40, is no reading. (The GE3 port's code, after Peanuts Native's SocZones.)
+namespace nvn {
+namespace {
+bool cpu_or_gpu_zone(std::string t) {
+    for (char& ch : t) ch = static_cast<char>(tolower(static_cast<unsigned char>(ch)));
+    for (const char* no : {"trip", "skin", "batt", "charg", "usb", "modem", "pa_", "pmic", "xo", "wifi", "camera", "flash"})
+        if (t.find(no) != std::string::npos) return false;
+    for (const char* yes : {"cpu", "gpu", "g3d", "soc", "big", "mid", "little", "tsens", "apc", "cluster"})
+        if (t.find(yes) != std::string::npos) return true;
+    return false;
+}
+
+std::string read_line(const char* path) {
+    char buf[64] = {};
+    FILE* f = fopen(path, "r");
+    if (!f) return {};
+    const size_t got = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    std::string t(buf, got);
+    while (!t.empty() && (t.back() == '\n' || t.back() == ' ')) t.pop_back();
+    return t;
+}
+
+int zone_celsius(const char* path) {
+    const std::string t = read_line(path);
+    if (t.empty()) return INT_MIN;
+    char* end = nullptr;
+    long v = strtol(t.c_str(), &end, 10);
+    if (end == t.c_str()) return INT_MIN;
+    if (v > 1000 || v < -1000) v /= 1000;
+    return v < 200 && v > -40 ? static_cast<int>(v) : INT_MIN;
+}
+
+// The battery's temperature: tenths of a degree (/sys/class/power_supply/battery/temp, as Android's own BatteryManager
+// reads it); readable on most phones where the thermal zones aren't
+int battery_reading() {
+    for (const char* path : {"/sys/class/power_supply/battery/temp", "/sys/class/power_supply/Battery/temp"}) {
+        const std::string t = read_line(path);
+        if (t.empty()) continue;
+        char* end = nullptr;
+        const long v = strtol(t.c_str(), &end, 10);
+        if (end == t.c_str()) continue;
+        const long c = v > 1000 ? v / 1000 : v / 10;  // (millidegrees on a few phones)
+        if (c > -40 && c < 100) return static_cast<int>(c);
+    }
+    return INT_MIN;
+}
+
+std::atomic<int> g_celsius{INT_MIN}, g_battery{INT_MIN};
+
+void start_thermal_reader() {
+    static const bool started = [] {
+        std::thread([] {
+            pthread_setname_np(pthread_self(), "Thermal");
+            std::vector<std::string> zones;
+            std::string names;
+            for (int i = 0; i < 200 && zones.size() < 64; i++) {
+                char type_path[64], temp_path[64], mode_path[64];
+                snprintf(type_path, sizeof type_path, "/sys/class/thermal/thermal_zone%d/type", i);
+                snprintf(temp_path, sizeof temp_path, "/sys/class/thermal/thermal_zone%d/temp", i);
+                snprintf(mode_path, sizeof mode_path, "/sys/class/thermal/thermal_zone%d/mode", i);
+                const std::string t = read_line(type_path);
+                if (t.empty()) {
+                    if (access(temp_path, F_OK) != 0) break;  // (past the last zone)
+                    continue;
+                }
+                if (read_line(mode_path).rfind("disabled", 0) == 0) continue;
+                if (!cpu_or_gpu_zone(t) || zone_celsius(temp_path) == INT_MIN) continue;
+                zones.push_back(temp_path);
+                if (names.size() < 160) names += (names.empty() ? "" : ", ") + t;
+            }
+            if (zones.empty())
+                NVN_LOG("hud: the phone doesn't let apps read the chip's temperature: %s\n",
+                        battery_reading() != INT_MIN ? "the overlay shows the battery's" : "nor the battery's (thermal headroom)");
+            else
+                NVN_LOG("hud: chip temperature from %zu thermal zones (%s)\n", zones.size(), names.c_str());
+            for (;;) {
+                int hottest = INT_MIN;
+                for (const std::string& z : zones) hottest = std::max(hottest, zone_celsius(z.c_str()));
+                g_celsius.store(hottest, std::memory_order_relaxed);
+                if (zones.empty()) g_battery.store(battery_reading(), std::memory_order_relaxed);
+                timespec ts{2, 0};
+                nanosleep(&ts, nullptr);
+            }
+        }).detach();
+        return true;
+    }();
+    (void)started;
+}
+}  // namespace
+
+int soc_celsius() {
+    start_thermal_reader();
+    return g_celsius.load(std::memory_order_relaxed);
+}
+
+int battery_celsius() {
+    start_thermal_reader();
+    return g_battery.load(std::memory_order_relaxed);
+}
+}  // namespace nvn
+
+// For the loader's JNI (android_main.cpp: nativeImportProgress), which reaches libnnsdk by symbol
+extern "C" __attribute__((visibility("default"))) void nnsdk_import_progress(int percent, const char* stage) {
+    nvn::hud::import_progress(percent, stage);
+}

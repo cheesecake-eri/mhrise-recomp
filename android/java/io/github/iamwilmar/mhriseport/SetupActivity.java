@@ -459,6 +459,13 @@ public final class SetupActivity extends Activity {
                 }
                 prefs.edit().putBoolean(migration, true).apply();
             }
+            // The loose natives folder (LooseNatives: FirstNatives' job), before the patch slots are laid out: Switch
+            // files are a quick copy, PC ones a conversion when they changed, on a thread with a dialog that says how far
+            if (!loosePicked && LooseNatives.source(data) != null || !loosePicked && hasLooseMods(data)) {
+                syncLoose(data);
+                return;
+            }
+            loosePicked = false;
             try {
                 ModFiles.prepareForLaunch(data);
             } catch (IOException e) {
@@ -476,6 +483,54 @@ public final class SetupActivity extends Activity {
             return;
         }
         launchGame();
+    }
+
+    private boolean loosePicked;  // (the loose natives done for this start: startGame goes on past them)
+
+    private static boolean hasLooseMods(File data) {
+        File mods = ModFiles.modsDir(data);
+        for (String n : new String[] {LooseNatives.SWITCH_MOD, LooseNatives.PC_MOD})
+            if (new File(mods, n).isDirectory()) return true;
+        return false;
+    }
+
+    private void syncLoose(File data) {
+        TextView text = new TextView(this);
+        text.setPadding(48, 32, 48, 32);
+        text.setText(tr("Loose natives folder…", "散装 natives 文件夹…"));
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(tr("Getting the natives folder ready", "正在准备 natives 文件夹"))
+                .setView(text).setCancelable(false).create();
+        dialog.show();
+        final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
+        final boolean[] running = {true};
+        ui.post(new Runnable() {
+            @Override
+            public void run() {
+                if (!running[0]) return;
+                String now = ModFiles.progress;
+                int at = ModFiles.percent;
+                if (now != null) text.setText((at >= 0 ? at + " %  " : "") + now);
+                ui.postDelayed(this, 300);
+            }
+        });
+        new Thread(() -> {
+            String said;
+            try {
+                said = LooseNatives.sync(data);
+            } catch (IOException | RuntimeException e) {
+                said = "Loose natives: " + e.getMessage();
+            } finally {
+                ModFiles.done();
+            }
+            final String msg = said;
+            runOnUiThread(() -> {
+                running[0] = false;
+                dialog.dismiss();
+                if (msg != null) android.widget.Toast.makeText(this, msg, android.widget.Toast.LENGTH_LONG).show();
+                loosePicked = true;
+                startGame();
+            });
+        }, "LooseNatives").start();
     }
 
     private void launchGame() {

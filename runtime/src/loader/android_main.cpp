@@ -29,6 +29,7 @@
 
 #include "adrenotools/driver.h"
 #include "loader/camera_swipe.h"
+#include "loader/imports.h"
 #include "loader/crash.h"
 #include "loader/run.h"
 #include "nnsdk/host.h"
@@ -805,6 +806,17 @@ extern "C" JNIEXPORT void JNICALL Java_io_github_iamwilmar_mhriseport_GameActivi
 extern "C" JNIEXPORT void JNICALL Java_io_github_iamwilmar_mhriseport_GameActivity_nativeCameraSwipe(JNIEnv*, jclass,
                                                                                                     jfloat dx, jfloat dy) {
     camera_swipe::add(dx, dy);
+}
+// A mod being added: how far along (0..100, -1 done) and its stage, for the overlay's bar (hud.cpp)
+extern "C" JNIEXPORT void JNICALL Java_io_github_iamwilmar_mhriseport_GameActivity_nativeImportProgress(JNIEnv* env, jclass,
+                                                                                                       jint percent,
+                                                                                                       jstring stage) {
+    // (the overlay is in libnnsdk; before it's loaded there's no game to draw on, and nothing to do)
+    auto* show = reinterpret_cast<void (*)(int, const char*)>(nnsdk_symbol("nnsdk_import_progress"));
+    if (!show) return;
+    const char* text = stage ? env->GetStringUTFChars(stage, nullptr) : nullptr;
+    show(percent, text ? text : "");
+    if (text) env->ReleaseStringUTFChars(stage, text);
 }
 extern "C" JNIEXPORT jint JNICALL Java_io_github_iamwilmar_mhriseport_GameActivity_nativeCameraDirect(JNIEnv*, jclass) {
     return static_cast<jint>(camera_swipe::direct());

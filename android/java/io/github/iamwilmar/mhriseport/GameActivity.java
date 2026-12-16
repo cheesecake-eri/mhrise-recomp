@@ -40,6 +40,7 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
     static native void nativeTouch(long buttons, int sticksOn, float lx, float ly, float rx, float ry);
     static native void nativeTouchPoint(int action, float x, float y, long timeNs, int viewWidth, int viewHeight);
     static native void nativeCameraSwipe(float dx, float dy);
+    static native void nativeImportProgress(int percent, String stage);
     static native int nativeCameraDirect();
     static native void nativePad(float deadzone, float trigger, int rightAxes, long[] combos, long[] mapping);
     static native void nativeTextAnswer(int serial, String text);
@@ -846,6 +847,23 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
             return;
         }
         Toast.makeText(this, "Adding it…", Toast.LENGTH_SHORT).show();
+        ModFiles.done();
+        if (request == IMPORT_MOD) ModFiles.step(null, 0, "STARTING");
+        final boolean[] running = {true};
+        // A big mod (a PC .pak of a new monster: thousands of files) takes minutes: what it's doing, every few seconds,
+        // so it doesn't look like nothing happened
+        final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
+        ui.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (!running[0]) return;
+                String now = ModFiles.progress;
+                int at = ModFiles.percent;
+                if (now != null && !isFinishing())
+                    Toast.makeText(GameActivity.this, (at >= 0 ? at + " % · " : "") + now + "…", Toast.LENGTH_SHORT).show();
+                ui.postDelayed(this, 4000);
+            }
+        }, 4000);
         new Thread(() -> {
             String done;
             try {
@@ -862,8 +880,13 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
                     if (!isFinishing()) new SettingsMenu(this, controls).askPakKind(uri);
                 });
                 return;
+            } catch (ModFiles.NothingToAdd e) {
+                done = "Nothing to add: " + e.getMessage();
             } catch (java.io.IOException | RuntimeException e) {
                 done = "Couldn't add it: " + e.getMessage();
+            } finally {
+                running[0] = false;
+                ModFiles.done();
             }
             final File made = ModFiles.lastImported;
             final File added = request == IMPORT_MOD && made != null && made.isDirectory() ? made : null;
