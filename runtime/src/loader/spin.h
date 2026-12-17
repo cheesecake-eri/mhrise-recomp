@@ -5,7 +5,7 @@
 // through a gate that counts the passes: a wait that has lasted 2 ms starts to sleep a little between polls. Short
 // waits, the ones that matter for latency, are never touched.
 //
-// Switch: spin_gate in mhr.ini (on by default). The log has a "[spin]" line when it patches and while it throttles.
+// Switch: spin_gate = 1 in mhr.ini (off by default). The log has a "[spin]" line when it patches and while it throttles.
 
 #include <string>
 

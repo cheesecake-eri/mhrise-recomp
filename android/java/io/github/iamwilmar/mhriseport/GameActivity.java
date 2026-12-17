@@ -39,9 +39,7 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
 
     static native void nativeTouch(long buttons, int sticksOn, float lx, float ly, float rx, float ry);
     static native void nativeTouchPoint(int action, float x, float y, long timeNs, int viewWidth, int viewHeight);
-    static native void nativeCameraSwipe(float dx, float dy);
     static native void nativeImportProgress(int percent, String stage);
-    static native int nativeCameraDirect();
     static native void nativePad(float deadzone, float trigger, int rightAxes, long[] combos, long[] mapping);
     static native void nativeTextAnswer(int serial, String text);
     // What Android's Back does (1: opens the settings, 0: it is "-" for the game), to the loader
@@ -572,23 +570,6 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
     public void send(long buttons, int sticksOn, float lx, float ly, float rx, float ry) {
         try {
             nativeTouch(buttons, sticksOn, lx, ly, rx, ry);
-        } catch (UnsatisfiedLinkError ignored) {
-        }
-    }
-
-    @Override
-    public int cameraDirect() {
-        try {
-            return nativeCameraDirect();
-        } catch (UnsatisfiedLinkError ignored) {
-            return 0;
-        }
-    }
-
-    @Override
-    public void cameraSwipe(float dx, float dy) {
-        try {
-            nativeCameraSwipe(dx, dy);
         } catch (UnsatisfiedLinkError ignored) {
         }
     }

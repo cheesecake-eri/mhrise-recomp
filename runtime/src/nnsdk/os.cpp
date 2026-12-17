@@ -580,7 +580,7 @@ const CpuMasks& cpu_masks() {
         }
         m.tiered = m.usable && CPU_COUNT(&m.prime) >= 1 && CPU_COUNT(&m.mid) >= 2;
         if (m.tiered)
-            printf("[nnsdk] afinidad por niveles: primero %#llx, medios %#llx (no_core_tiers: sin niveles)\n",
+            printf("[nnsdk] afinidad por niveles: primero %#llx, medios %#llx (core_tiers: en uso; sin él, núcleos grandes)\n",
                    static_cast<unsigned long long>(mask_bits(m.prime)), static_cast<unsigned long long>(mask_bits(m.mid)));
         printf("[nnsdk] afinidad: núcleos grandes %#llx de %#llx%s\n", static_cast<unsigned long long>(mask_bits(m.big)),
                static_cast<unsigned long long>(mask_bits(m.all)),
@@ -610,7 +610,10 @@ pid_t g_heavy_tid = 0;
 
 const cpu_set_t& desired_mask(const CpuMasks& m, const CriticalThread& t, bool off) {
     if (off) return m.all;
-    if (!m.tiered || NVN_FLAG("no_core_tiers")) return m.big;
+    // Off by default since 1.0.139: on some phones the busiest thread alone on the top core and the rest squeezed onto the
+    // mid ones made frame times uneven (the top core throttles or is taken away, the heaviest thread changes and they all
+    // move). <data>/core_tiers: the tiers, as in 1.0.139.
+    if (!m.tiered || !NVN_FLAG("core_tiers")) return m.big;
     if (g_heavy_tid ? t.tid == g_heavy_tid : strcmp(t.name, "NvnSubmit") == 0) return m.prime;
     return m.mid;
 }
@@ -706,7 +709,7 @@ void pin_current_thread() {
     g_any_critical = m.usable;
     printf("[nnsdk] hilo crítico '%s' (tid %d): %s\n", t.name, t.tid,
            !m.usable ? "sin máscara" : off ? "sin afinidad (no_affinity)"
-           : (m.tiered && !NVN_FLAG("no_core_tiers")) ? (CPU_EQUAL(&desired_mask(m, t, false), &m.prime) ? "nivel superior" : "núcleos medios")
+           : (m.tiered && NVN_FLAG("core_tiers")) ? (CPU_EQUAL(&desired_mask(m, t, false), &m.prime) ? "nivel superior" : "núcleos medios")
                                                       : "núcleos grandes");
 }
 
@@ -1664,14 +1667,14 @@ void refresh_critical_threads() {
     const bool flag_changed = off != applied_off;  // entonces no es que se haya perdido
     applied_off = off;
     static int64_t last_measure = 0;
-    if (m.tiered && !off && !NVN_FLAG("no_core_tiers")) {
+    if (m.tiered && !off && NVN_FLAG("core_tiers")) {
         update_heavy_thread(last_measure ? static_cast<double>(now - last_measure) / 1e9 : 0);
         last_measure = now;
     } else {
         last_measure = 0;
     }
     static bool applied_tiers = false;
-    const bool tiers = m.tiered && !NVN_FLAG("no_core_tiers");
+    const bool tiers = m.tiered && NVN_FLAG("core_tiers");
     const bool changed = flag_changed || tiers != applied_tiers;  // un interruptor en vivo: no es una máscara perdida
     applied_tiers = tiers;
     std::erase_if(g_critical, [&](const CriticalThread& t) { return !apply_mask(t, desired_mask(m, t, off), !changed); });

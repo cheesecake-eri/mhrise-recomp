@@ -28,7 +28,6 @@
 #include <string>
 
 #include "adrenotools/driver.h"
-#include "loader/camera_swipe.h"
 #include "loader/imports.h"
 #include "loader/crash.h"
 #include "loader/run.h"
@@ -790,7 +789,6 @@ extern "C" JNIEXPORT void JNICALL Java_io_github_iamwilmar_mhriseport_GameActivi
     const uint32_t on = static_cast<uint32_t>(sticks_on) & 3u;
     const uint32_t was = g_touch_sticks_on.exchange(on);
     const float v[4] = {lx, ly, rx, ry};
-    camera_swipe::touch_stick(rx, ry, (on & 2u) != 0);
     const uint32_t forced = g_forced_sticks;  // (one a combo holds stays the combo's until it lets go)
     for (int k = 0; k < 4; k++) {
         g_touch_sticks[k] = to_stick(v[k]);
@@ -801,12 +799,6 @@ extern "C" JNIEXPORT void JNICALL Java_io_github_iamwilmar_mhriseport_GameActivi
     publish();
 }
 
-// Camera swipe (camera_swipe.cpp): a drag on the game, in fractions of the screen's height with Swipe speed applied,
-// for the axes the game's camera angle is turned directly; and which those are now (bit 0 across, bit 1 up and down)
-extern "C" JNIEXPORT void JNICALL Java_io_github_iamwilmar_mhriseport_GameActivity_nativeCameraSwipe(JNIEnv*, jclass,
-                                                                                                    jfloat dx, jfloat dy) {
-    camera_swipe::add(dx, dy);
-}
 // A mod being added: how far along (0..100, -1 done) and its stage, for the overlay's bar (hud.cpp)
 extern "C" JNIEXPORT void JNICALL Java_io_github_iamwilmar_mhriseport_GameActivity_nativeImportProgress(JNIEnv* env, jclass,
                                                                                                        jint percent,
@@ -817,9 +809,6 @@ extern "C" JNIEXPORT void JNICALL Java_io_github_iamwilmar_mhriseport_GameActivi
     const char* text = stage ? env->GetStringUTFChars(stage, nullptr) : nullptr;
     show(percent, text ? text : "");
     if (text) env->ReleaseStringUTFChars(stage, text);
-}
-extern "C" JNIEXPORT jint JNICALL Java_io_github_iamwilmar_mhriseport_GameActivity_nativeCameraDirect(JNIEnv*, jclass) {
-    return static_cast<jint>(camera_swipe::direct());
 }
 
 // Un toque que no es de ningún control, para el panel del HUD: en píxeles de la vista, que mide view_w x view_h

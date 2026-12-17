@@ -17,7 +17,6 @@
 #include "loader/hud_layout.h"
 #include "loader/mod_sound.h"
 #include "loader/other_hunters.h"
-#include "loader/camera_swipe.h"
 #include "loader/tdb71.h"
 #include "loader/tls.h"
 #include <algorithm>
@@ -582,7 +581,6 @@ bool initialize_resident(const Module &main, const fs::path &directory,
     mod_lua::fit_wide_screens(L);
     mod_lua::add_hud_layout(L);
     mod_lua::add_other_hunters(L);
-    mod_lua::add_camera_swipe(L);
   }
   return !run || load_scripts(L, directory);
 }
@@ -666,7 +664,6 @@ void on_player_update(uintptr_t context, uintptr_t manager) {
       mod_lua::fit_wide_screens(resident_vm.get());
       mod_lua::add_hud_layout(resident_vm.get());
       mod_lua::add_other_hunters(resident_vm.get());
-      mod_lua::add_camera_swipe(resident_vm.get());
       load_scripts(resident_vm.get(), p.script.parent_path() / "autorun");
       auto live = p.script.parent_path() / "live";
       if (fs::exists(live))

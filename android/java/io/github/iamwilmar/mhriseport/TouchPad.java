@@ -26,10 +26,6 @@ final class TouchPad extends View {
     interface Host {
         void send(long buttons, int sticksOn, float lx, float ly, float rx, float ry);
         void touchPoint(int action, float x, float y, long timeNs, int width, int height);
-        // Camera swipe on the game's camera angle (camera_swipe.cpp): which axes it takes now (bit 0 across, bit 1 up
-        // and down), and a drag for them, in fractions of the screen's height
-        int cameraDirect();
-        void cameraSwipe(float dx, float dy);
         boolean modTouch(int action, int id, float screenX, float screenY);
         void tick();       // la vibración de un botón pulsado
         void openMenu();
@@ -197,19 +193,29 @@ final class TouchPad extends View {
         long mask;        // los botones que pulsa ahora
         int dirs;         // la cruceta: los brazos
         float dx, dy;     // en edición: la distancia del dedo al centro del control
-        boolean camera;   // a swipe on the game: it turns the camera
+        boolean camera;   // a swipe on the game: it moves the right stick
         float lastX, lastY;
         long lastT;
     }
-    // Camera swipe: a finger that drags on the game, away from the controls, turns the camera. Where the loader turns the
-    // game's camera angle itself (the player camera, once it has seen which way the stick turns it: camera_swipe.cpp)
-    // the drag goes there as a distance, so the same drag always turns the same amount; otherwise (menus, other cameras,
-    // the first moments) it goes through the right stick, by how fast the finger moves. A tap still goes to the game's
-    // touch screen. The stick goes back to the middle when the finger stops.
-    private final Runnable cameraStop = () -> {
-        rx = ry = 0;
-        update();
-    };
+    // Camera swipe: a finger that drags on the game, away from the controls, turns the camera through the right stick (a
+    // phone game's swipe camera; the game only has a stick to turn it with), so everything the game does with that stick
+    // works from a swipe too: the item wheel, and its own camera speed and inverted axes in the options. A tap still goes
+    // to the game's touch screen.
+    //
+    // By distance, not speed: each bit of drag adds the stick time it's worth (Swipe speed x 2 seconds of full stick per
+    // screen height: at 100 %, a drag of half the screen's height is a second of full stick, as the speed-based swipe
+    // was for that drag in that second), and the stick pays it out (cameraTick). So the same drag turns the camera
+    // the same amount however fast it's made: a flick faster than full stick keeps turning at full stick until it's all
+    // paid (before, anything past the stick's edge was lost, so speeds above that did nothing), and a slow drag is lifted
+    // past the game's dead zone (before, it fell in it and the camera didn't move).
+    private static final float kSettle = 0.06f;    // s: what's owed is paid at owed / kSettle per second (up to full stick)
+    private static final float kLift = 0.12f;      // the least stick sent while something's owed (past the game's dead zone)
+    private static final float kOwedMax = 2.0f;    // s of full stick at most per axis (a huge flick at 500 % can't spin on)
+    private static final long kTickMs = 8;
+    private float owedX, owedY;                    // stick-seconds still to send, +x right, +y down
+    private long tickAt;
+    private boolean ticking;
+    private final Runnable cameraTick = this::cameraTick;
     private final Finger[] fingers = new Finger[MAX_FINGERS];
     private long pulse;  // L3 / R3 de un toque corto en un stick, unos instantes
     private final boolean[] latched = new boolean[Ctl.values().length];  // tap to hold: pressed until tapped again
@@ -392,6 +398,7 @@ final class TouchPad extends View {
                         if (f.hud) host.touchPoint(MotionEvent.ACTION_CANCEL, f.x, f.y, timeNs, getWidth(), getHeight());
                         f.hud = false;
                         f.camera = true;
+                        owedX = owedY = 0;  // (a new swipe stops what the last one had left to turn)
                         f.lastX = f.x;
                         f.lastY = f.y;
                         f.lastT = e.getEventTime();
@@ -421,11 +428,7 @@ final class TouchPad extends View {
                     } else if (!editing && f.ctl != null) {
                         release(f, !all);
                     }
-                    if (f.camera) {
-                        removeCallbacks(cameraStop);
-                        rx = ry = 0;
-                        f.camera = false;
-                    }
+                    if (f.camera) f.camera = false;  // (what it still owes is paid out: the turn it was made for)
                     f.id = -1;
                     f.ctl = null;
                     f.hud = false;
@@ -441,27 +444,52 @@ final class TouchPad extends View {
 
     private static float clamp(float v, float lo, float hi) { return Math.max(lo, Math.min(hi, v)); }
 
-    // On the camera's angle: the distance moved, as a fraction of the screen's height, times Swipe speed. On the stick:
-    // full stick for a drag of about half the screen's height a second (at 100 %), smoothed over a few events
+    // A drag adds its stick time (see Camera swipe above); the tick sends it
     private void swipe(Finger f, long timeMs) {
-        float dt = Math.max(timeMs - f.lastT, 4) / 1000f;
-        float speed = cfg.swipeSpeed / 100f;
-        float gain = 2.0f * speed / getHeight();
-        int direct = host.cameraDirect();
-        float mx = f.x - f.lastX, my = f.y - f.lastY;
-        if (direct != 0) {
-            float h = Math.max(getHeight(), 1);
-            host.cameraSwipe((direct & 1) != 0 ? mx / h * speed : 0, (direct & 2) != 0 ? my / h * speed : 0);
-        }
-        float vx = (direct & 1) != 0 ? 0 : clamp(mx / dt * gain, -1, 1);
-        float vy = (direct & 2) != 0 ? 0 : clamp(my / dt * gain, -1, 1);
-        rx = (direct & 1) != 0 ? 0 : rx * 0.4f + vx * 0.6f;
-        ry = (direct & 2) != 0 ? 0 : ry * 0.4f + vy * 0.6f;
+        float h = Math.max(getHeight(), 1);
+        float gain = 2.0f * cfg.swipeSpeed / 100f / h;
+        owedX = clamp(owedX + (f.x - f.lastX) * gain, -kOwedMax, kOwedMax);
+        owedY = clamp(owedY + (f.y - f.lastY) * gain, -kOwedMax, kOwedMax);
         f.lastX = f.x;
         f.lastY = f.y;
         f.lastT = timeMs;
-        removeCallbacks(cameraStop);
-        postDelayed(cameraStop, 70);
+        if (!ticking) {
+            ticking = true;
+            tickAt = SystemClock.uptimeMillis();
+            cameraTick();
+        }
+    }
+
+    // One axis: the stick for what's owed (the game's rate goes with the stick past its dead zone, which kLift stands
+    // for), and what that pays over dt
+    private static float stickFor(float owed) {
+        float s = clamp(owed / kSettle, -1, 1);
+        if (Math.abs(s) < 1e-3f) return 0;
+        return Math.signum(s) * (kLift + (1 - kLift) * Math.abs(s));
+    }
+
+    private static float paid(float stick, float dt) {
+        if (stick == 0) return 0;
+        return Math.signum(stick) * (Math.abs(stick) - kLift) / (1 - kLift) * dt;
+    }
+
+    private void cameraTick() {
+        long now = SystemClock.uptimeMillis();
+        float dt = Math.min(Math.max(now - tickAt, 1), 50) / 1000f;
+        tickAt = now;
+        // (what the stick sent since the last tick, paid; then the stick for what's left)
+        owedX -= clamp(paid(rx, dt), -Math.abs(owedX), Math.abs(owedX));
+        owedY -= clamp(paid(ry, dt), -Math.abs(owedY), Math.abs(owedY));
+        if (Math.abs(owedX) < 1e-4f) owedX = 0;
+        if (Math.abs(owedY) < 1e-4f) owedY = 0;
+        rx = stickFor(owedX);
+        ry = stickFor(owedY);
+        update();
+        if (owedX != 0 || owedY != 0) {
+            postDelayed(cameraTick, kTickMs);
+        } else {
+            ticking = false;
+        }
     }
 
     private void press(Finger f, boolean first) {
@@ -711,7 +739,9 @@ final class TouchPad extends View {
             f.camera = false;
             f.mask = 0;
         }
-        removeCallbacks(cameraStop);
+        removeCallbacks(cameraTick);
+        ticking = false;
+        owedX = owedY = 0;
         pulse = 0;
         java.util.Arrays.fill(latched, false);
         lx = ly = rx = ry = 0;

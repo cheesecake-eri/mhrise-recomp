@@ -142,9 +142,11 @@ void make_stub(uint32_t* stub, uint32_t* site, uint32_t* head, Site* rec) {
 
 void patch(Module& mod) {
     const auto values = nnsdk::ini::read();
+    // Off unless spin_gate = 1 (since 1.0.139's report of uneven frame rates): a gated wait sleeps between polls, and on
+    // Android a short sleep often oversleeps, so the frame that waited ends late.
     const auto it = values.find("spin_gate");
-    if (it != values.end() && !nnsdk::ini::truthy(it->second)) {
-        printf("[spin] off (spin_gate = 0)\n");
+    if (it == values.end() || !nnsdk::ini::truthy(it->second)) {
+        printf("[spin] off (spin_gate = 1 turns it on)\n");
         return;
     }
     auto* text = reinterpret_cast<uint32_t*>(mod.base + mod.seg_off[0]);
