@@ -580,7 +580,7 @@ const CpuMasks& cpu_masks() {
         }
         m.tiered = m.usable && CPU_COUNT(&m.prime) >= 1 && CPU_COUNT(&m.mid) >= 2;
         if (m.tiered)
-            printf("[nnsdk] afinidad por niveles: primero %#llx, medios %#llx (core_tiers: en uso; sin él, núcleos grandes)\n",
+            printf("[nnsdk] afinidad por niveles posible: primero %#llx, medios %#llx (solo con core_tiers; si no, núcleos grandes)\n",
                    static_cast<unsigned long long>(mask_bits(m.prime)), static_cast<unsigned long long>(mask_bits(m.mid)));
         printf("[nnsdk] afinidad: núcleos grandes %#llx de %#llx%s\n", static_cast<unsigned long long>(mask_bits(m.big)),
                static_cast<unsigned long long>(mask_bits(m.all)),

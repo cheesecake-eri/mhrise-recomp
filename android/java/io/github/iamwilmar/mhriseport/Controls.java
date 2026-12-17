@@ -102,7 +102,7 @@ final class Controls {
     int touchDeadzone = 8;      // % del radio del stick táctil
     boolean stickPress = true;  // un toque corto en un stick es L3 / R3
     boolean cameraSwipe = true; // dragging on the game (away from the controls) turns the camera
-    int swipeSpeed = 100;       // %: how far the camera turns for a drag (stick time per distance)
+    int swipeSpeed = 100;       // %: how far the camera turns for a drag
     final float[][] place = new float[Ctl.values().length][3];
     final boolean[] shown = new boolean[Ctl.values().length];
     final int[] shape = new int[Ctl.values().length];  // SHAPES

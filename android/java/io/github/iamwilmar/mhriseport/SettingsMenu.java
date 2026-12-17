@@ -1379,11 +1379,7 @@ final class SettingsMenu {
                     cfg.cameraSwipe = v != 0;
                     build();  // (the camera warning at the end of the page)
                 });
-        number(tr("Swipe speed", "滑动速度"), tr("How far the camera turns for the same drag. By distance: the same drag "
-                + "turns it the same amount however fast it's made (a quick flick keeps turning until it's done, a slow one "
-                + "still moves it). A swipe moves the right stick, so the game's own camera speed applies on top.",
-                "相同拖动距离对应的镜头转动幅度。按距离计算：同样的拖动无论快慢都转动相同角度（快速甩动会继续转完，缓慢拖动也能转动）。滑动即右摇杆，游戏自身的镜头速度设置同样生效。"),
-                25, 500, 25, " %", () -> cfg.swipeSpeed,
+        number(tr("Swipe speed", "滑动速度"), tr("How far the camera turns for the same drag.", "相同拖动距离对应的镜头转动幅度。"), 25, 500, 25, " %", () -> cfg.swipeSpeed,
                 v -> cfg.swipeSpeed = v);
         number(tr("Stick dead zone", "摇杆死区"),
                 tr("How far a touch stick moves from its centre before it counts.", "虚拟摇杆离开中心多远后开始响应。"), 0, 30, 1, " %",
