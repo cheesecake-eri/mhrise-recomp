@@ -1179,6 +1179,11 @@ final class SettingsMenu {
                 tr("Every 10 seconds, where the port's CPU time goes (\"perfil\" lines in the log), without the rest of "
                         + "the detailed log. Turn it on, play a minute, and send the report.", "每 10 秒将 CPU 耗时分布写入日志的「perfil」行。开启后游玩一分钟再保存报告即可。"),
                 "perf_stats", false);
+        flag(tr("CPU profile (functions)", "CPU 函数分析"),
+                tr("Every minute, for 10 seconds, which functions the busiest threads spend their CPU time in (\"perfil cpu\" "
+                        + "lines in the log). Turn it on, play two minutes where it's slow, and send the report.",
+                        "每分钟用 10 秒记录最繁忙的线程把 CPU 时间花在哪些函数上（日志中的「perfil cpu」行）。开启后在卡顿的地方游玩两分钟，再发送报告。"),
+                "cpu_profile", false);
         header(tr("Bug report", "问题报告"));
         note(tr("For testers: stand where the problem shows, tap Capture this frame, wait a few seconds, then Save the "
                 + "report and send the zip from your Download folder.", "在能看到问题的位置点「捕获当前帧」，稍等几秒，再保存报告。压缩包位于下载目录。") + (reportStatus != null ? "\n" + reportStatus : ""));

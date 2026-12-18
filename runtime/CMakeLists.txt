@@ -6,10 +6,14 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 add_compile_options(-Wall -Wextra)
 # Release (tools/build_apk.sh RELEASE=1, la de los jugadores): cada función y dato en su sección para que el enlazador
 # tire lo que nadie usa, funciones idénticas plegadas (solo las que no se comparan por dirección) y sin tabla de
-# símbolos (la dinámica, la que enlaza el juego, se queda). Sin LTO: con lo que el juego enlaza por nombre, sin probar.
+# símbolos de depuración. La tabla de símbolos (.symtab) se queda, sin DWARF: el perfil de CPU por funciones
+# (cpu_profile.cpp) nombra con ella lo que muestrea; no se carga en memoria, solo ocupa en el APK. Punteros de marco en
+# todo (-fno-omit-frame-pointer): el perfil sigue la cadena de llamadas por ellos. Sin LTO: con lo que el juego enlaza
+# por nombre, sin probar.
+add_compile_options(-fno-omit-frame-pointer)
 if(CMAKE_BUILD_TYPE STREQUAL "Release")
   add_compile_options(-ffunction-sections -fdata-sections)
-  add_link_options(-Wl,--gc-sections -Wl,--icf=safe -s)
+  add_link_options(-Wl,--gc-sections -Wl,--icf=safe -Wl,--strip-debug)
 endif()
 
 option(MHRISE_LUA_DEBUG "Build the read-only Lua/TDB startup debugger" OFF)
@@ -26,6 +30,7 @@ if(NOT MHRISE_LOADER_ONLY)
 add_library(nnsdk SHARED
   src/nnsdk/account.cpp
   src/nnsdk/cheats.cpp
+  src/nnsdk/cpu_profile.cpp
   src/nnsdk/audio.cpp
   src/nnsdk/codec.cpp
   src/nnsdk/cxx.cpp

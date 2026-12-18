@@ -28,12 +28,14 @@ void on_thread_start() {
 }  // namespace nnsdk
 
 namespace nnsdk {
-void start_cheats();  // cheats.cpp
+void start_cheats();       // cheats.cpp
+void start_cpu_profile();  // cpu_profile.cpp
 }
 
 extern "C" void nnsdk_attach(const NnsdkHost* host) {
     g_host = *host;
     nnsdk::start_cheats();
+    nnsdk::start_cpu_profile();
 }
 
 // El crt0 de cada módulo la llama desde DT_INIT con sus tablas; si no devuelve 1, el

@@ -1421,7 +1421,8 @@ void SleepThread(TimeSpan t) {
                    __builtin_return_address(0));
     }
     timespec ts{static_cast<time_t>(t.ns / 1'000'000'000), static_cast<long>(t.ns % 1'000'000'000)};
-    nanosleep(&ts, nullptr);
+    while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {  // (a signal, e.g. the CPU profile's: the rest of the sleep)
+    }
 }
 
 int ChangeThreadPriority(ThreadType* type, int priority) {
