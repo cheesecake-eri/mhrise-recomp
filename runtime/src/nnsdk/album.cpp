@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -102,7 +103,12 @@ Result save(const void* image, size_t size, ImageSize image_size) {
     std::vector<uint8_t> from_gpu;
     if (lit * 100 < size_t(kWidth) * kHeight) {
         from_gpu.resize(size_t(kWidth) * kHeight * 4);
-        if (nvn::read_photo(from_gpu.data(), kWidth, kHeight)) image = from_gpu.data();
+        if (nvn::read_photo(from_gpu.data(), kWidth, kHeight)) {
+            // Into the game's own buffer too: whatever it does with the photo after this (its album keeps one) gets
+            // the picture, not the black it read
+            memcpy(const_cast<void*>(image), from_gpu.data(), from_gpu.size());
+            image = from_gpu.data();
+        }
         else printf("[album] no render target of the photo's size from the GPU: saved as the game gave it\n");
     }
     const time_t now = time(nullptr);

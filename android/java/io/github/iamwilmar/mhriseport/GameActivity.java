@@ -599,6 +599,30 @@ public final class GameActivity extends NativeActivity implements TouchPad.Host 
                                                                                           : VibrationEffect.DEFAULT_AMPLITUDE));
     }
 
+    // The GPU's device was lost (android_main.cpp, gpu_watch): the driver reset the GPU, the game can't draw anymore and
+    // would stay on its loading screen for good. Said once, with a report saved on the way (the log has what led to it).
+    void gpuLost() {
+        runOnUiThread(() -> {
+            if (isFinishing()) return;
+            File data = SettingsMenu.gameFolder(this);
+            if (data != null) BugReport.save(data, false, done -> { });
+            new android.app.AlertDialog.Builder(this)
+                    .setTitle("The GPU stopped")
+                    .setMessage("The phone's graphics driver reset the GPU (Vulkan device lost), so the game can't draw "
+                            + "anymore and would stay on this screen. Close it and open it again.\n\nA bug report was "
+                            + "saved to your Download folder. If it keeps happening: Settings → Restore default settings "
+                            + "(experimental options can cause this), and turn on Debug → GPU breadcrumbs before sending "
+                            + "the next report.")
+                    .setCancelable(false)
+                    .setPositiveButton("Close the game", (d, w) -> {
+                        finishAffinity();
+                        android.os.Process.killProcess(android.os.Process.myPid());
+                    })
+                    .setNegativeButton("Keep it open", null)
+                    .show();
+        });
+    }
+
     // Controller haptics, from the loader's own thread (android_main.cpp, rumble_pusher): the game's vibration as amplitudes
     // of its low and high bands, 0..1, at the strength Settings → Controller → Haptic strength gives (0: off)
     void rumble(float low, float high) {

@@ -731,6 +731,16 @@ void force_level(Texture& t, uint32_t layer, uint32_t level, uint8_t why) {
 // lo que se pinta en la CPU), de más de 64 KB (hasta ahí content_hash ya las mira enteras), que caben en el staging, no
 // sparse (el streaming llega por MapVirtual y por niveles enteros, que la huella sí ve) y sin no_watch. Las de un nivel
 // desde su primera subida; las demás cuando ya han cambiado una vez.
+// The GPU's device lost (vkQueueSubmit or a fence: the driver reset the GPU after a fault or a hang). Nothing drawn
+// after it shows, the game waits for work that never finishes and stays on what it was showing (a player's report:
+// "stuck loading the village", 23 DEVICE_LOST in the log and nothing else). Counted here; the loader asks for it
+// (nnsdk_gpu_lost, android_main.cpp's GpuWatch) and the app tells the player to restart, with what to try.
+std::atomic<int> g_device_lost{0};
+void note_device_lost() {
+    if (g_device_lost.fetch_add(1) == 0)
+        NVN_LOG("la GPU se perdió (VK_ERROR_DEVICE_LOST): nada de lo que se dibuje desde aquí se verá; se avisa al jugador\n");
+}
+
 // more (<data>/watch_more, Settings → Performance → Watch memory for writes; off by default): compressed and mipmapped
 // textures too, from their first upload. Most of the game's textures are those, so most were checked with their print
 // every frame: in the hunt CPU profile, the prints of textures were 16 % of the submit thread and those of buffers 13 %.
@@ -2356,7 +2366,28 @@ private:
     void note_texture_gpu_write(Texture& t, const char* what) {
         if (t.storage && !mirrors_.empty())
             note_gpu_write_vs_mirrors(reinterpret_cast<uintptr_t>(t.storage), t.layout.total_size(), what);
+        const uint64_t before = t.gpu_write_frame;
         t.gpu_write_frame = frame_;
+        // A block-linear picture the GPU draws once in a while (not in the last kRareGap frames): the photo mode's
+        // capture. MH Rise draws the photo into a 1280x720 RGBA8 sRGB target once and then reads that target's memory
+        // on the CPU, block-linear, for the photo it keeps in its own album (the SS1_data*Slot saves): with only the
+        // Vulkan image holding the picture, the in-game album showed a black or stale photo while the PNG from the GPU
+        // was right. Such a target's level 0 goes back to its memory at the end of the submit too, swizzled as the
+        // game reads it; one drawn every frame never qualifies (its gap is 0), and each goes back kReturnRareMax times
+        // at most. Only 2D single-level 4-byte colour targets up to 1920x1080. <data>/no_rare_return: as before.
+        static const bool rare_off = NVN_FLAG("no_rare_return");
+        if (!rare_off && !t.layout.linear && t.storage && t.returned < kReturnRareMax && frame_ - before >= kRareGap &&
+            t.desc.width <= 1920 && t.desc.height <= 1080 && std::max(t.desc.levels, 1) == 1 && t.desc.depth <= 1 &&
+            t.layers <= 1 && t.desc.samples <= 1 && (t.aspect & VK_IMAGE_ASPECT_COLOR_BIT) && !t.bcn && !t.astc &&
+            t.layout.bytes_per_block == 4 && t.layout.block_w == 1 && t.layout.block_h == 1 &&
+            std::find(linear_written_.begin(), linear_written_.end(), &t) == linear_written_.end()) {
+            linear_written_.push_back(&t);
+            static int logged = 0;
+            if (logged++ < 16)
+                NVN_LOG("block-linear target %dx%d format 0x%x drawn after %llu frames (%s): goes back to its memory at %p\n",
+                        t.desc.width, t.desc.height, t.desc.format, static_cast<unsigned long long>(frame_ - before), what,
+                        static_cast<void*>(t.storage));
+        }
         if (t.layout.linear && t.storage && t.returned < kReturnLinearMax &&
             std::find(linear_written_.begin(), linear_written_.end(), &t) == linear_written_.end()) {
             linear_written_.push_back(&t);
@@ -2372,6 +2403,8 @@ private:
     // keeps being written (more than kReturnLinearMax times) stops: that one isn't for the CPU.
     std::vector<Texture*> linear_written_;
     static constexpr uint32_t kReturnLinearMax = 600;
+    static constexpr uint32_t kReturnRareMax = 16;
+    static constexpr uint64_t kRareGap = 60;
     void return_linear_textures();
     uint64_t mirror_bytes_ = 0, prof_mirror_bytes_ = 0, prof_mirrors_direct_ = 0, prof_direct_bytes_ = 0;
     // may_upload = false (con el render pass ya empezado): solo uno revisado en este envío.
@@ -2997,7 +3030,10 @@ bool Executor::init() {
 void Executor::wait_slot(InFlight& f) {
     if (!f.pending) return;
     auto t0 = std::chrono::steady_clock::now();
-    if (vkWaitForFences(vk()->device, 1, &f.fence, VK_TRUE, UINT64_MAX) == VK_ERROR_DEVICE_LOST) crumb_report();
+    if (vkWaitForFences(vk()->device, 1, &f.fence, VK_TRUE, UINT64_MAX) == VK_ERROR_DEVICE_LOST) {
+        note_device_lost();
+        crumb_report();
+    }
     // Con migas: el último envío ya acabó y aun así una empezó y no acabó. El driver abortó ese trabajo sin perder el
     // dispositivo (la Mali-G615 de un Dimensity 8300: cada envío 700 ms, el vigilante de la GPU matando un trabajo colgado,
     // y la pantalla en negro). Mismo informe que con la GPU perdida, una vez.
@@ -3134,6 +3170,7 @@ void Executor::finish(bool wait) {
     recording_ = false;
     if (r != VK_SUCCESS) {
         NVN_LOG("vkQueueSubmit: %s\n", vk_result_name(r));
+        if (r == VK_ERROR_DEVICE_LOST) note_device_lost();
         crumb_report();
     } else {
         {
@@ -13879,7 +13916,7 @@ void Executor::return_linear_textures() {
             continue;
         const LevelLayout& l = t->layout.levels[0];
         const uint32_t row = l.width * f->bytes;
-        if (t->layout.stride < row || VkDeviceSize{row} * l.height > kStagingChunk) continue;
+        if ((t->layout.linear && t->layout.stride < row) || VkDeviceSize{row} * l.height > kStagingChunk) continue;
         flush_clears(t);
         Staging::Alloc a = staging_->alloc(VkDeviceSize{row} * l.height, 16);
         if (!a.data) continue;
@@ -13904,6 +13941,13 @@ void Executor::return_linear_textures() {
         Texture& t = *c.t;
         const LevelLayout& l = t.layout.levels[0];
         uint8_t* dst = t.storage + l.offset;
+        if (!t.layout.linear) {  // a rare block-linear target (note_texture_gpu_write): swizzled as the game reads it
+            nnsdk::watch::before_kernel_write(dst, l.size);
+            const BlockBox box{0, 0, 0, l.width, l.height, 1};
+            swizzle_region(l, t.layout.bytes_per_block, box, c.a.data, c.row, size_t{c.row} * l.height, dst);
+            t.returned++;
+            continue;
+        }
         nnsdk::watch::before_kernel_write(dst, size_t{t.layout.stride} * l.height);
         for (uint32_t y = 0; y < l.height; y++) memcpy(dst + size_t{y} * t.layout.stride, c.a.data + size_t{y} * c.row, c.row);
         if (++t.returned == kReturnLinearMax)
@@ -14235,4 +14279,9 @@ extern "C" __attribute__((visibility("default"))) float nnsdk_picture_aspect() {
 }
 extern "C" __attribute__((visibility("default"))) float nnsdk_output_aspect() {
     return nvn::g_output_aspect.load(std::memory_order_relaxed);
+}
+
+// For the loader (android_main.cpp, GpuWatch): how many times the GPU's device was lost (0: never)
+extern "C" __attribute__((visibility("default"))) int nnsdk_gpu_lost() {
+    return nvn::g_device_lost.load(std::memory_order_relaxed);
 }

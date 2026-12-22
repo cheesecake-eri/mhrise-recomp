@@ -985,6 +985,31 @@ void request_settings() {
 // activity when it changes, and again every 40 ms while it's on: the vibration the activity starts is a short one, so it is
 // renewed, and a game that stops asking (paused, or the graph gone) lets it end by itself. The strength the player chose and
 // which motors there are is the activity's business (Rumble.java), so this sends the game's amplitudes as they are.
+// The GPU lost (nnsdk_gpu_lost: VK_ERROR_DEVICE_LOST in the renderer): the game can't draw anymore and would sit on
+// its loading screen. Once, the activity says so (GameActivity.gpuLost: restart, and what to try if it keeps
+// happening). Polled every second; the renderer's library may not be loaded yet at first.
+void* gpu_watch(void*) {
+    pthread_setname_np(pthread_self(), "GpuWatch");
+    int (*lost)() = nullptr;
+    for (;;) {
+        sleep(1);
+        if (!lost) lost = reinterpret_cast<int (*)()>(nnsdk_symbol("nnsdk_gpu_lost"));
+        if (!lost || lost() == 0) continue;
+        JNIEnv* env = nullptr;
+        JavaVMAttachArgs attach{JNI_VERSION_1_6, "GpuWatch", nullptr};
+        if (!g_activity || g_activity->vm->AttachCurrentThread(&env, &attach) != JNI_OK || !env) return nullptr;
+        jclass cls = env->GetObjectClass(g_activity->clazz);
+        jmethodID tell = cls ? env->GetMethodID(cls, "gpuLost", "()V") : nullptr;
+        if (env->ExceptionCheck()) env->ExceptionClear(), tell = nullptr;
+        if (tell) {
+            env->CallVoidMethod(g_activity->clazz, tell);
+            if (env->ExceptionCheck()) env->ExceptionClear();
+        }
+        g_activity->vm->DetachCurrentThread();
+        return nullptr;
+    }
+}
+
 void* rumble_pusher(void*) {
     pthread_setname_np(pthread_self(), "Rumble");
     JNIEnv* env = nullptr;
@@ -1155,6 +1180,7 @@ void android_main(android_app* app) {
     {
         pthread_t thread;
         if (pthread_create(&thread, nullptr, rumble_pusher, nullptr) == 0) pthread_detach(thread);
+        if (pthread_create(&thread, nullptr, gpu_watch, nullptr) == 0) pthread_detach(thread);
     }
     if (const char* a = getenv("NIER_AUTOJUEGO"); a && *a) {
         pthread_t thread;
