@@ -49,6 +49,11 @@ struct TextureDesc {
 static_assert(sizeof(TextureDesc) <= 96);
 
 constexpr int kTextureFlagDisplay = 0x1, kTextureFlagImage = 0x4, kTextureFlagLinear = 0x10;
+// LINEAR_RENDER_TARGET: a render target stored pitch-linear (rows at the builder's stride, or the width aligned to 128
+// bytes), like LINEAR. MH Rise's album decodes a saved photo's JPEG into such a 174x174 / 960x960 target and draws it;
+// as block-linear, its rows came out as noise. <data>/no_linear_rt (at start): block-linear as before.
+constexpr int kTextureFlagLinearRenderTarget = 0x40;
+bool texture_linear(int flags);
 constexpr int kTarget1D = 0, kTarget2D = 1, kTarget3D = 2, kTarget1DArray = 3, kTarget2DArray = 4,
               kTarget2DMultisample = 5, kTarget2DMultisampleArray = 6, kTargetRectangle = 7, kTargetCube = 8,
               kTargetCubeArray = 9, kTargetBuffer = 10;
