@@ -2375,6 +2375,10 @@ private:
         // was right. Such a target's level 0 goes back to its memory at the end of the submit too, swizzled as the
         // game reads it; one drawn every frame never qualifies (its gap is 0), and each goes back kReturnRareMax times
         // at most. Only 2D single-level 4-byte colour targets up to 1920x1080. <data>/no_rare_return: as before.
+        // Laid out as plain rows (pitch = width x 4), not block-linear: the engine's photo serializer
+        // (snow.AlbumSaveService.savePhoto(RenderTargetTextureResourceHolder) → Test_PhotoTextureControl.CalcSerialize,
+        // found with a Lua probe) copies the target's memory as rows. Swizzled, the bytes it saved were block-linear read
+        // as rows (the PNG of 2026-12-22 10:58: horizontal streaks, 128-row bands), and the album showed them scrambled.
         static const bool rare_off = NVN_FLAG("no_rare_return");
         if (!rare_off && !t.layout.linear && t.storage && t.returned < kReturnRareMax && frame_ - before >= kRareGap &&
             t.desc.width <= 1920 && t.desc.height <= 1080 && std::max(t.desc.levels, 1) == 1 && t.desc.depth <= 1 &&
@@ -13941,10 +13945,10 @@ void Executor::return_linear_textures() {
         Texture& t = *c.t;
         const LevelLayout& l = t.layout.levels[0];
         uint8_t* dst = t.storage + l.offset;
-        if (!t.layout.linear) {  // a rare block-linear target (note_texture_gpu_write): swizzled as the game reads it
-            nnsdk::watch::before_kernel_write(dst, l.size);
-            const BlockBox box{0, 0, 0, l.width, l.height, 1};
-            swizzle_region(l, t.layout.bytes_per_block, box, c.a.data, c.row, size_t{c.row} * l.height, dst);
+        if (!t.layout.linear) {  // a rare block-linear target (note_texture_gpu_write): as rows, as the engine reads it
+            const size_t bytes = std::min<size_t>(size_t{c.row} * l.height, l.size);
+            nnsdk::watch::before_kernel_write(dst, bytes);
+            memcpy(dst, c.a.data, bytes);
             t.returned++;
             continue;
         }
