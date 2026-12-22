@@ -1422,6 +1422,7 @@ private:
     // Muestreo: subir la textura si cambió (lo del bucle de texturas del draw), su vista con el tipo que declara el shader
     // y la de reserva de ese tipo (un 2D enlazado a un cubo o a una 3D es indefinido).
     void prepare_sampled(Texture& t);
+    void rows_from_cpu(Texture& t);
     VkImageView sampled_view(Texture* t, const TextureViewDesc& v, uint32_t texture_type);
     VkImageView dummy_view(uint32_t texture_type);
     void log_sampler_once(uint32_t id, const Sampler* smp, const char* why);  // DEPURACIÓN (registro)
@@ -2407,7 +2408,7 @@ private:
     // keeps being written (more than kReturnLinearMax times) stops: that one isn't for the CPU.
     std::vector<Texture*> linear_written_;
     static constexpr uint32_t kReturnLinearMax = 600;
-    static constexpr uint32_t kReturnRareMax = 16;
+    static constexpr uint32_t kReturnRareMax = 100000;  // (the photo mode reuses its targets for every photo)
     static constexpr uint64_t kRareGap = 60;
     void return_linear_textures();
     uint64_t mirror_bytes_ = 0, prof_mirror_bytes_ = 0, prof_mirrors_direct_ = 0, prof_direct_bytes_ = 0;
@@ -5328,6 +5329,38 @@ bool Executor::decode_level(Texture& t, const LevelLayout& lv, const uint8_t* bl
 
 void Executor::upload(Texture& t) {
     if (t.gpu_written || !t.storage || !t.image) return;
+    // A render target's texture (COMPRESSIBLE, 0x8) of one 4-byte colour level up to 1920x1080 that the CPU fills: the
+    // album's photo and thumbnail targets, which the engine fills with a saved photo's bytes (loadPhoto /
+    // loadThumbnail). Those bytes are rows, as it copied them out of the photo target (see note_texture_gpu_write), not
+    // block-linear: deswizzled, the album's thumbnails were noise. Uploaded as rows. <data>/no_rare_return: as before.
+    static const bool rows_off = NVN_FLAG("no_rare_return");
+    if (!rows_off && (t.desc.flags & 0x8) && !t.layout.linear && std::max(t.desc.levels, 1) == 1 && t.desc.depth <= 1 &&
+        t.layers <= 1 && t.desc.samples <= 1 && t.desc.width <= 1920 && t.desc.height <= 1080 && !t.bcn && !t.astc &&
+        (t.aspect & VK_IMAGE_ASPECT_COLOR_BIT) && t.layout.bytes_per_block == 4 && t.layout.block_w == 1 &&
+        t.layout.block_h == 1 && !t.layout.levels.empty()) {
+        const LevelLayout& l = t.layout.levels[0];
+        const size_t row = size_t{l.width} * 4, bytes = std::min<size_t>(row * l.height, l.size);
+        Staging::Alloc a = staging_->alloc(bytes, 16);
+        if (!a.data) return;
+        memcpy(a.data, t.storage + l.offset, bytes);
+        barrier();
+        VkBufferImageCopy r{};
+        r.bufferOffset = a.offset;
+        r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        r.imageExtent = {l.width, static_cast<uint32_t>(bytes / row), 1};
+        note_gpu_work();
+        vkCmdCopyBufferToImage(cmd_, a.buffer, t.image, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+        barrier();
+        std::fill(t.level_forced.begin(), t.level_forced.end(), 0);
+        t.uploaded = true;
+        t.content_hash = content_hash(t);
+        t.checked_frame = frame_;
+        static int logged = 0;
+        if (logged++ < 16)
+            NVN_LOG("render target texture %dx%d format 0x%x at %p filled by the CPU: uploaded as rows\n", t.desc.width,
+                    t.desc.height, t.desc.format, static_cast<void*>(t.storage));
+        return;
+    }
     LoadTimer timer(*this, kLdUpload, t.layout.total_size());
     if (std::find(frame_uploads_.begin(), frame_uploads_.end(), &t) == frame_uploads_.end()) frame_uploads_.push_back(&t);
     if (!t.uploaded) prof_texture_bytes_ += t.layout.total_size();  // DEPURACIÓN: memoria de texturas subidas
@@ -7089,7 +7122,41 @@ bool Executor::resolve_handle(uint32_t word, const Resource& r, Texture*& tex, T
     return tex != nullptr;
 }
 
+// The way back of the photo (see note_texture_gpu_write): the album loads a saved photo by writing its bytes, rows as the
+// engine copied them out, into a render target's memory (AlbumSaveService.loadPhoto / loadThumbnail with a
+// RenderTargetTextureResourceHolder), and then draws that target. A target is never uploaded from the CPU (gpu_written),
+// so the album showed black. A target that went back as rows is looked at once a frame when sampled: if its rows are
+// not the ones written back, the CPU wrote a picture there and it goes up into the image.
+void Executor::rows_from_cpu(Texture& t) {
+    if (!t.rows_hash || t.rows_checked_frame == frame_ || !t.image || !t.storage || t.layout.levels.empty()) return;
+    t.rows_checked_frame = frame_;
+    const LevelLayout& l = t.layout.levels[0];
+    const size_t row = size_t{l.width} * 4, bytes = std::min<size_t>(row * l.height, l.size);
+    const uint64_t now = range_hash(t.storage + l.offset, bytes) | 1;
+    if (now == t.rows_hash) return;
+    Staging::Alloc a = staging_->alloc(bytes, 16);
+    if (!a.data) return;
+    t.rows_hash = now;
+    memcpy(a.data, t.storage + l.offset, bytes);
+    split_why_ = "filas de la CPU a un render target";
+    end_render_pass();
+    st_.rt_dirty = true;
+    barrier();
+    VkBufferImageCopy r{};
+    r.bufferOffset = a.offset;
+    r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    r.imageExtent = {l.width, static_cast<uint32_t>(bytes / row), 1};
+    note_gpu_work();
+    vkCmdCopyBufferToImage(cmd_, a.buffer, t.image, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+    barrier();
+    static int logged = 0;
+    if (logged++ < 16)
+        NVN_LOG("render target %dx%d format 0x%x at %p: the CPU wrote rows there (a photo loaded), up into its image\n",
+                t.desc.width, t.desc.height, t.desc.format, static_cast<void*>(t.storage));
+}
+
 void Executor::prepare_sampled(Texture& t) {
+    if (t.gpu_written && t.rows_hash) rows_from_cpu(t);
     if (!pending_clears_.empty()) flush_clears(&t);  // su borrado diferido, antes de leerla
     apply_texel_writes(t);
     // Como en el bucle de texturas del draw: vigilada, por páginas escritas; si no, por la huella (cpu_texture_changed).
@@ -9371,6 +9438,7 @@ void Executor::draw_unmoved(const cmd::Draw& in) {
                 samples_target = samples_target || (opt_.solo_escritos ? is_written_pass_target(b.tex) : is_pass_target(b.tex));
             if (merge_passes_ && b.tex && in_render_pass_ && r.kind == Resource::Image && r.is_written && is_pass_target(b.tex))
                 writes_target = true;
+            if (b.tex && b.tex->gpu_written && b.tex->rows_hash) rows_from_cpu(*b.tex);
             if (b.tex && ensure_image(*b.tex, cmd_) && !b.tex->gpu_written && b.tex->storage) {
                 if (cpu_texture_changed(*b.tex)) {
                     split_why_ = "subida de textura";
@@ -12076,6 +12144,7 @@ void Executor::dispatch(const cmd::Dispatch& v) {
         if (b.tex) check_integer(*cs, r, *b.tex, b.view);
         if (b.tex) flush_clears(b.tex);  // su borrado diferido, antes de leerla o escribirla
         if (b.tex) apply_texel_writes(*b.tex);
+        if (b.tex && b.tex->gpu_written && b.tex->rows_hash) rows_from_cpu(*b.tex);
         if (b.tex && ensure_image(*b.tex, cmd_) && !b.tex->gpu_written && b.tex->storage && cpu_texture_changed(*b.tex))
             upload(*b.tex);
         if (b.tex && b.tex->image && r.kind == Resource::Image && r.is_written) {
@@ -13949,6 +14018,8 @@ void Executor::return_linear_textures() {
             const size_t bytes = std::min<size_t>(size_t{c.row} * l.height, l.size);
             nnsdk::watch::before_kernel_write(dst, bytes);
             memcpy(dst, c.a.data, bytes);
+            t.rows_hash = range_hash(dst, bytes) | 1;
+            t.rows_checked_frame = frame_;
             t.returned++;
             continue;
         }
