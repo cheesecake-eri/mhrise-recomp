@@ -7105,7 +7105,10 @@ bool Executor::resolve_handle(uint32_t word, const Resource& r, Texture*& tex, T
 // rows_from_cpu). <data>/no_rare_return: as any other texture.
 bool photo_rows(const Texture& t) {
     static const bool off = NVN_FLAG("no_rare_return");
-    if (off || t.layout.linear || !(t.desc.flags & 0x8) || std::max(t.desc.levels, 1) != 1 || t.desc.target != kTarget2D ||
+    // A render target: COMPRESSIBLE (0x8), or drawn by the GPU (the 1280x720 capture is neither compressible nor
+    // returned without this: the photo of 16:23 was black).
+    if (off || t.layout.linear || !((t.desc.flags & 0x8) || t.gpu_written) || std::max(t.desc.levels, 1) != 1 ||
+        t.desc.target != kTarget2D ||
         t.desc.samples > 1 || t.bcn || t.astc || t.layout.bytes_per_block != 4 || t.layout.block_w != 1 ||
         t.layout.block_h != 1 || t.layout.levels.empty())
         return false;
