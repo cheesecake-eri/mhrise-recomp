@@ -5480,6 +5480,11 @@ void Executor::upload(Texture& t) {
             size_t zeros = 0;
             if (photo) {  // rows in its memory (photo_rows)
                 memcpy(a.data, src, std::min<size_t>(linear_size, lv.size));
+                static int logged = 0;
+                if (logged++ < 16)
+                    NVN_LOG("[album] textura %dx%d formato 0x%x flags 0x%x en %p subida como filas (%s)\n", t.desc.width,
+                            t.desc.height, t.desc.format, t.desc.flags, static_cast<void*>(t.storage),
+                            partial ? "lo que cambió" : "entera");
             } else if (gpu_rows && gpu_unswizzle(lv, bpb, src, a)) {
                 unswizzled_on_gpu = true;
             } else if (upload_v1) {
@@ -7107,7 +7112,11 @@ bool photo_rows(const Texture& t) {
     static const bool off = NVN_FLAG("no_rare_return");
     // A render target: COMPRESSIBLE (0x8), or drawn by the GPU (the 1280x720 capture is neither compressible nor
     // returned without this: the photo of 16:23 was black).
-    if (off || t.layout.linear || !((t.desc.flags & 0x8) || t.gpu_written) || std::max(t.desc.levels, 1) != 1 ||
+    // 174x174 and 960x960 also when only the CPU fills them: the album decodes a saved photo's JPEG into a texture of
+    // that size and draws it into the target (after loadThumbnail, a 174x174 target drawn: the noise of 18:46 is rows
+    // deswizzled). 1280x720: render targets only (the game has 1280x720 RGBA8 pictures of its own).
+    const bool odd_size = (t.desc.width == 174 && t.desc.height == 174) || (t.desc.width == 960 && t.desc.height == 960);
+    if (off || t.layout.linear || !((t.desc.flags & 0x8) || t.gpu_written || odd_size) || std::max(t.desc.levels, 1) != 1 ||
         t.desc.target != kTarget2D ||
         t.desc.samples > 1 || t.bcn || t.astc || t.layout.bytes_per_block != 4 || t.layout.block_w != 1 ||
         t.layout.block_h != 1 || t.layout.levels.empty())
