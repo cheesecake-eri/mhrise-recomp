@@ -98,19 +98,13 @@ Result save(const void* image, size_t size, ImageSize image_size) {
     for (size_t k = 0; k < size_t(kWidth) * kHeight * 4; k += 4) lit += (px[k] | px[k + 1] | px[k + 2]) != 0;
     printf("[album] photo %p (%zu bytes): %.1f%% of its pixels not black;%s\n", image, size,
            100.0 * double(lit) / (double(kWidth) * kHeight), nvn::describe_memory(image, size).c_str());
-    // Black (under 1 % lit): the game read its render target's memory, where the GPU's picture isn't. The picture from
-    // the GPU instead (the latest 1280x720 render target), so the saved photo is what the game showed.
-    std::vector<uint8_t> from_gpu;
-    if (lit * 100 < size_t(kWidth) * kHeight) {
-        from_gpu.resize(size_t(kWidth) * kHeight * 4);
-        if (nvn::read_photo(from_gpu.data(), kWidth, kHeight)) {
-            // Into the game's own buffer too: whatever it does with the photo after this (its album keeps one) gets
-            // the picture, not the black it read
-            memcpy(const_cast<void*>(image), from_gpu.data(), from_gpu.size());
-            image = from_gpu.data();
-        }
-        else printf("[album] no render target of the photo's size from the GPU: saved as the game gave it\n");
-    }
+    // The game gives the bytes of its photo render target's memory, block-linear (the photo target goes back to its
+    // memory swizzled, see executor.cpp note_texture_gpu_write: the same bytes the in-game album saves and shows), not
+    // rows. The picture from the GPU instead (the latest 1280x720 render target), so the PNG is what the game showed;
+    // the game's buffer stays as it is (its album keeps those bytes).
+    std::vector<uint8_t> from_gpu(size_t(kWidth) * kHeight * 4);
+    if (nvn::read_photo(from_gpu.data(), kWidth, kHeight)) image = from_gpu.data();
+    else printf("[album] no render target of the photo's size from the GPU: saved as the game gave it\n");
     const time_t now = time(nullptr);
     tm local{};
     localtime_r(&now, &local);

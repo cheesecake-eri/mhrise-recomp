@@ -95,9 +95,9 @@ struct Texture {
     uint64_t gpu_write_frame = 0;  // last executor frame the GPU wrote it (any way)
     uint64_t used_frame = 0;       // last executor frame anything asked for its image (memory_saver)
     uint32_t returned = 0;         // times its level 0 went back to its memory (linear: the CPU reads it, executor.cpp)
-    // A rare target that went back to its memory as rows (executor.cpp, return_linear_textures): the print of those rows
-    // then, and the frame they were last looked at. Rows the CPU writes there later (the album loading a photo into
-    // it) go up into the image (rows_from_cpu).
+    // A rare target that went back to its memory (executor.cpp, return_linear_textures): the print of that memory then,
+    // and the frame it was last looked at. What the CPU writes there later (the album loading a photo into it) goes up
+    // into the image (rows_from_cpu).
     uint64_t rows_hash = 0, rows_checked_frame = 0;
     bool rt_recurring = false;
     bool storage_image = false;  // la imagen se creó con STORAGE: se puede enlazar como imagen (ejecutor)
