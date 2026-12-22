@@ -91,6 +91,7 @@ void dump_rejected_spirv(const std::string& name, const std::vector<uint32_t>& s
 
 using nvnshader::Resource;
 using nvnshader::Stage;
+bool photo_rows(const Texture& t);  // MH Rise's photo targets: rows in their memory (below)
 
 // Dónde espera el compilador de NVN cada cosa (deducido de los shaders traducidos):
 constexpr uint32_t kTextureHandleBank = 2;      // handles de textura: c2[0x168 + 8·i]
@@ -2381,7 +2382,9 @@ private:
         // found with a Lua probe) copies the target's memory as rows. Swizzled, the bytes it saved were block-linear read
         // as rows (the PNG of 2026-12-22 10:58: horizontal streaks, 128-row bands), and the album showed them scrambled.
         static const bool rare_off = NVN_FLAG("no_rare_return");
-        if (!rare_off && !t.layout.linear && t.storage && t.returned < kReturnRareMax && frame_ - before >= kRareGap &&
+        // Only the photo targets (photo_rows): other render targets share their memory with others (Unreal-style
+        // aliasing in the engine's pools), and giving it back or reading it again there threw pictures into the bloom.
+        if (!rare_off && photo_rows(t) && t.storage && t.returned < kReturnRareMax && frame_ - before >= kRareGap &&
             t.desc.width <= 1920 && t.desc.height <= 1080 && std::max(t.desc.levels, 1) == 1 && t.desc.depth <= 1 &&
             t.layers <= 1 && t.desc.samples <= 1 && (t.aspect & VK_IMAGE_ASPECT_COLOR_BIT) && !t.bcn && !t.astc &&
             t.layout.bytes_per_block == 4 && t.layout.block_w == 1 && t.layout.block_h == 1 &&
@@ -5455,7 +5458,8 @@ void Executor::upload(Texture& t) {
             const bool bc_gpu = t.bcn && !t.astc && bc_on_gpu(t);
             const bool count_zeros = astc && bpb == 16;
             // Unswizzled by the GPU: only what's copied to the image as it is
-            const bool gpu_rows = !L.linear && !t.bcn && !count_zeros && !upload_v1 && (lv.width_blocks * bpb) % 16 == 0 &&
+            const bool photo = photo_rows(t);
+            const bool gpu_rows = !L.linear && !photo && !t.bcn && !count_zeros && !upload_v1 && (lv.width_blocks * bpb) % 16 == 0 &&
                                   lv.size <= kStagingChunk && linear_size >= 16 && unswizzle_on_gpu();
             if (bc_gpu || gpu_rows) {
                 a = staging_->alloc(linear_size, std::max<VkDeviceSize>(vk()->props.limits.minStorageBufferOffsetAlignment, 16));
@@ -5474,7 +5478,9 @@ void Executor::upload(Texture& t) {
             // cada carga va a la RAM), 2 cargas de 8 bytes por bloque de cada nivel ASTC subido.
             // <datos>/upload_v1: como antes (copia trozo a trozo y bloques a cero releídos del staging).
             size_t zeros = 0;
-            if (gpu_rows && gpu_unswizzle(lv, bpb, src, a)) {
+            if (photo) {  // rows in its memory (photo_rows)
+                memcpy(a.data, src, std::min<size_t>(linear_size, lv.size));
+            } else if (gpu_rows && gpu_unswizzle(lv, bpb, src, a)) {
                 unswizzled_on_gpu = true;
             } else if (upload_v1) {
                 if (L.linear) {
@@ -6697,9 +6703,10 @@ bool Executor::apply_texel_writes(Texture& t) {
                 if (!a.data) return true;
             }
             const uint8_t* level = t.storage + size_t{w.layer + k} * L.layer_size + lv.offset;
-            if (L.linear) {
+            if (L.linear || photo_rows(t)) {
+                const size_t stride = L.linear ? L.stride : size_t{lv.width} * bpb;
                 for (uint32_t y = 0; y < w.box.height; y++)
-                    memcpy(a.data + y * row, level + size_t{w.box.y + y} * L.stride + size_t{w.box.x} * bpb, row);
+                    memcpy(a.data + y * row, level + size_t{w.box.y + y} * stride + size_t{w.box.x} * bpb, row);
             } else {
                 deswizzle_region(lv, bpb, w.box, level, a.data, row, row * w.box.height);
             }
@@ -7090,13 +7097,29 @@ bool Executor::resolve_handle(uint32_t word, const Resource& r, Texture*& tex, T
     return tex != nullptr;
 }
 
+// MH Rise's photo targets (the 1280x720 capture, the 960x960 photo and the 174x174 thumbnail: render targets, 4-byte
+// colour, one level): the engine reads and writes their memory as plain rows. It copies a photo's memory byte for byte
+// into a JPEG it saves (SS1_dataNNNSlot.bin: swizzled bytes there came out as streaks), and to show a saved photo it
+// decodes the JPEG and copies the rows into a target's memory. So, for these only, the memory is rows both ways: what
+// goes back to it (return_linear_textures), and what goes up from it (upload, the WriteTexels/page boxes and
+// rows_from_cpu). <data>/no_rare_return: as any other texture.
+bool photo_rows(const Texture& t) {
+    static const bool off = NVN_FLAG("no_rare_return");
+    if (off || t.layout.linear || !(t.desc.flags & 0x8) || std::max(t.desc.levels, 1) != 1 || t.desc.target != kTarget2D ||
+        t.desc.samples > 1 || t.bcn || t.astc || t.layout.bytes_per_block != 4 || t.layout.block_w != 1 ||
+        t.layout.block_h != 1 || t.layout.levels.empty())
+        return false;
+    const int w = t.desc.width, h = t.desc.height;
+    return (w == 174 && h == 174) || (w == 960 && h == 960) || (w == 1280 && h == 720);
+}
+
 // The way back of the photo (see note_texture_gpu_write): the album loads a saved photo by writing its bytes, as the
 // engine copied them out, into a render target's memory (AlbumSaveService.loadPhoto / loadThumbnail with a
 // RenderTargetTextureResourceHolder), and then draws that target. A target is never uploaded from the CPU (gpu_written),
 // so the album showed black. A target that went back is looked at once a frame when sampled: if its memory is not what
 // was written back, the CPU wrote a picture there and it goes up (deswizzled) into the image.
 void Executor::rows_from_cpu(Texture& t) {
-    if (!t.rows_hash || t.rows_checked_frame == frame_ || !t.image || !t.storage || t.layout.levels.empty()) return;
+    if (!t.rows_hash || !photo_rows(t) || t.rows_checked_frame == frame_ || !t.image || !t.storage || t.layout.levels.empty()) return;
     t.rows_checked_frame = frame_;
     const LevelLayout& l = t.layout.levels[0];
     const uint64_t now = range_hash(t.storage + l.offset, l.size) | 1;
@@ -7106,7 +7129,8 @@ void Executor::rows_from_cpu(Texture& t) {
     Staging::Alloc a = staging_->alloc(bytes, 16);
     if (!a.data) return;
     t.rows_hash = now;
-    nvn::deswizzle_region(l, bpb, BlockBox{0, 0, 0, l.width, l.height, 1}, t.storage + l.offset, a.data, row, bytes);
+    if (photo_rows(t)) memcpy(a.data, t.storage + l.offset, std::min<size_t>(bytes, l.size));
+    else nvn::deswizzle_region(l, bpb, BlockBox{0, 0, 0, l.width, l.height, 1}, t.storage + l.offset, a.data, row, bytes);
     split_why_ = "la CPU escribió en un render target";
     end_render_pass();
     st_.rt_dirty = true;
@@ -13983,13 +14007,13 @@ void Executor::return_linear_textures() {
         Texture& t = *c.t;
         const LevelLayout& l = t.layout.levels[0];
         uint8_t* dst = t.storage + l.offset;
-        if (!t.layout.linear) {  // a rare block-linear target (note_texture_gpu_write): swizzled, as on the console
-            // The engine copies this memory byte for byte into the photo it saves and, to show a saved photo, copies
-            // those bytes into another texture's memory, which goes up deswizzled like any texture the CPU fills. Plain
-            // rows here (1.0.140 album3/album4) saved photos the album then showed as noise.
+        if (!t.layout.linear) {  // a rare block-linear target (note_texture_gpu_write): swizzled, or rows (photo_rows)
             nnsdk::watch::before_kernel_write(dst, l.size);
-            nvn::swizzle_region(l, t.layout.bytes_per_block, BlockBox{0, 0, 0, l.width, l.height, 1}, c.a.data, c.row,
-                                size_t{c.row} * l.height, dst);
+            if (photo_rows(t))
+                memcpy(dst, c.a.data, std::min<size_t>(size_t{c.row} * l.height, l.size));
+            else
+                nvn::swizzle_region(l, t.layout.bytes_per_block, BlockBox{0, 0, 0, l.width, l.height, 1}, c.a.data, c.row,
+                                    size_t{c.row} * l.height, dst);
             t.rows_hash = range_hash(dst, l.size) | 1;
             t.rows_checked_frame = frame_;
             t.returned++;
