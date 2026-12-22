@@ -1,4 +1,5 @@
 #include "loader/mod_ui.h"
+#include "loader/touch_menu.h"
 #include "loader/mod_font.h"
 #include "loader/lua_values.h"
 #include "loader/screen_projection.h"
@@ -30,6 +31,7 @@
 
 namespace {
 thread_local bool drawing = false;
+thread_local bool first_settings_tree = false;
 enum class Scope { Tree, Tooltip, Window, Id, Style, Group, Rect, Disabled, Popup, ItemWidth,
                    Child, ListBox, MenuBar, MainMenuBar, Menu, Table, StyleColor };
 thread_local std::vector<Scope> scopes;
@@ -420,7 +422,10 @@ int widget(lua_State *L) {
     lua_pushboolean(L, ImGui::Button(label, lua_isnoneornil(L, 2) ? ImVec2{} : vec2(L, 2)));
     return 1;
   case Tree: {
-    bool open = ImGui::TreeNode(label);
+    const bool main_tree=first_settings_tree && scopes.empty();
+    first_settings_tree=false;
+    bool open=main_tree ? ImGui::TreeNodeEx(label, ImGuiTreeNodeFlags_DefaultOpen | ImGuiTreeNodeFlags_Framed)
+                        : ImGui::TreeNode(label);
     if (open)
       scopes.push_back(Scope::Tree);
     lua_pushboolean(L, open);
@@ -839,11 +844,8 @@ void restyle(float scale) {
 float ui_scale = 1;
 std::mutex errors_mutex;
 std::vector<std::string> errors;  // (newest last, each once)
-bool place_again = true;
-std::atomic<float> window_alpha = .94f;  // (Mods → MOD UI opacity)
-float content_height = 0;  // how tall last frame's contents were: the window fits them
-int sections = 0, sections_drawn = 0;  // scripts with controls (last frame's, this frame's)  // (a new size puts the window back where a fresh one goes)
 
+std::atomic<float> window_alpha = .94f;  // (Mods → MOD UI opacity)
 enum class Primitive { Text, Line, FilledRect, OutlineRect, FilledCircle, OutlineCircle, FilledQuad, OutlineQuad,
                        WorldToScreen, WorldText };
 std::optional<rise::CameraMatrices> frame_camera;
@@ -1278,15 +1280,9 @@ void mod_lua::clear_script_errors() {
 }
 static void draw_errors() {
   std::lock_guard lock(errors_mutex);
-  if (errors.empty()) return;
-  ImGui::PushStyleColor(ImGuiCol_Text, rgb(0xF08070));
-  bool open = ImGui::CollapsingHeader(("Script errors (" + std::to_string(errors.size()) + ")").c_str(),
-                                      ImGuiTreeNodeFlags_DefaultOpen);
-  ImGui::PopStyleColor();
-  if (!open) return;
-  ImGui::TextDisabled("Errors still happening. A script that stops on one while loading adds nothing below.");
+  if (errors.empty()) ImGui::TextDisabled("No active script errors.");
   for (auto &e : errors)
-    ImGui::TextWrapped("%s", e.c_str());
+    ImGui::TextWrapped("%s", visible_text(e.c_str()));
   ImGui::Separator();
 }
 int mod_lua::call_ui_callback(lua_State *L, const char *id) {
@@ -1298,13 +1294,109 @@ int mod_lua::call_ui_callback(lua_State *L, const char *id) {
   if (id && drawing) ImGui::PopID();
   return status;
 }
-bool mod_lua::script_section(const char *name) {
-  if (!drawing) return true;
-  ++sections_drawn;
-  ImGui::PushStyleColor(ImGuiCol_Text, rgb(0xE2B65C));
-  bool open = ImGui::CollapsingHeader(visible_text(name), ImGuiTreeNodeFlags_DefaultOpen);
+namespace {
+rise_touch::Menu pages;
+rise_touch::Touch finger;
+ImGuiID nav_pane=0, settings_pane=0;
+unsigned page_key(const std::string &name) {
+  return ImHashData(name.data(), name.size());
+}
+void draw_mod_menu(ImGuiIO &io) {
+  const auto display=io.DisplaySize;
+  const float unit=std::min({ui_scale,display.x/610.f,display.y/268.f});
+  const float width=std::min(display.x*.96f,1100.f*unit);
+  ImGui::SetNextWindowPos({display.x*.5f,display.y*.5f},ImGuiCond_Always,{.5f,.5f});
+  ImGui::SetNextWindowSize({width,display.y*.94f});
+  ImGui::SetNextWindowBgAlpha(window_alpha.load());
+  bool open=true;
+  const auto flags=ImGuiWindowFlags_NoMove|ImGuiWindowFlags_NoResize|ImGuiWindowFlags_NoCollapse|
+      ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_NoScrollWithMouse|ImGuiWindowFlags_NoBringToFrontOnFocus;
+  ImGui::PushStyleColor(ImGuiCol_Text,rgb(0xE2B65C));
+  const bool shown=ImGui::Begin("MOD UI###MOD UI",&open,flags);
   ImGui::PopStyleColor();
-  return open;
+  nav_pane=settings_pane=0;
+  if (shown) {
+    const auto gold=rgb(0xE2B65C);
+    const auto child=ImGuiWindowFlags_NoMove;
+    const float sidebar=std::floor(ImGui::GetContentRegionAvail().x*.31f);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,{10*unit,13*unit});
+    ImGui::PushStyleVar(ImGuiStyleVar_GrabMinSize,29*unit);
+    ImGui::PushStyleVar(ImGuiStyleVar_ScrollbarSize,26*unit);
+    ImGui::BeginGroup();
+    size_t count;
+    { std::lock_guard lock(errors_mutex); count=errors.size(); }
+    const auto label=std::string("Errors  ")+std::to_string(count);
+    ImGui::PushStyleColor(ImGuiCol_Text,count ? rgb(0xFF9E86) : gold);
+    if (ImGui::Button(label.c_str(),{sidebar,0})) pages.errors=!pages.errors;
+    ImGui::PopStyleColor();
+    if (ImGui::BeginChild("##mod-list",{sidebar,0},ImGuiChildFlags(1),child)) {
+      nav_pane=ImGui::GetCurrentWindow()->ID;
+      ImGui::TextColored(gold,"MODS  %d",int(pages.names.size()));
+      ImGui::Separator();
+      for (const auto &name:pages.names) {
+        const auto key=page_key(name);
+        const bool selected=key==pages.selected && !pages.errors;
+        ImGui::PushID(name.c_str());
+        const auto pos=ImGui::GetCursorScreenPos();
+        const float w=std::max(1.f,ImGui::GetContentRegionAvail().x);
+        const float wrap=std::max(1.f,w-14*unit);
+        const auto *text=visible_text(name.c_str());
+        const float h=std::max(48*unit,ImGui::CalcTextSize(text,nullptr,false,wrap).y+18*unit);
+        if (ImGui::Selectable("##select",selected,0,{w,h})) {
+          pages.selected=key;
+          pages.errors=false;
+        }
+        if (selected && pages.reveal) ImGui::SetScrollHereY(.5f);
+        auto *list=ImGui::GetWindowDrawList();
+        if (selected) list->AddRectFilled(pos,{pos.x+3*unit,pos.y+h},ImGui::GetColorU32(gold));
+        list->AddText(ImGui::GetFont(),ImGui::GetFontSize(),{pos.x+8*unit,pos.y+9*unit},
+          ImGui::GetColorU32(selected ? gold : ImGui::GetStyleColorVec4(ImGuiCol_Text)),text,nullptr,wrap);
+        ImGui::PopID();
+      }
+      if (!pages.names.empty()) pages.reveal=false;
+    }
+    ImGui::EndChild();
+    ImGui::EndGroup();
+    ImGui::SameLine();
+    ImGui::PushID(pages.errors ? 0 : int(pages.selected));
+    if (ImGui::BeginChild("##mod-controls",{0,0},ImGuiChildFlags(1),child|ImGuiWindowFlags_HorizontalScrollbar)) {
+      settings_pane=ImGui::GetCurrentWindow()->ID;
+      ImGui::PushTextWrapPos(0);
+      if (pages.errors) {
+        ImGui::TextColored(gold,"SCRIPT ERRORS");
+        ImGui::Separator();
+        draw_errors();
+      } else if (pages.names.empty()) {
+        ImGui::TextDisabled("No mod controls available.");
+      } else {
+        for (const auto &name:pages.names) if (page_key(name)==pages.selected) {
+          ImGui::TextColored(gold,"%s",visible_text(name.c_str()));
+          break;
+        }
+        ImGui::Separator();
+      }
+      ImGui::PopTextWrapPos();
+      ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x*.46f);
+      // Lines wrap at the pane's edge: a phone's pane is narrow, and scripts' long status lines ran off it (their own
+      // windows keep ImGui's default)
+      ImGui::PushTextWrapPos(0.0f);
+      first_settings_tree=true;
+      mod_lua::draw_ui();
+      first_settings_tree=false;
+      ImGui::PopTextWrapPos();
+      ImGui::PopItemWidth();
+      pages.finish(page_key);
+    }
+    ImGui::EndChild();
+    ImGui::PopID();
+    ImGui::PopStyleVar(3);
+  }
+  ImGui::End();
+  if (!open) visible=false;
+}
+} // namespace
+bool mod_lua::script_section(const char *name) {
+  return !drawing || pages.section(name,page_key(name));
 }
 bool mod_lua::ui_visible() { return visible.load(); }
 void mod_lua::service_ui_frame() {
@@ -1323,40 +1415,7 @@ void mod_lua::service_ui_frame() {
   last = now;
   ImGui::NewFrame();
   drawing = true;
-  if (visible) {
-    // As wide as the settings menu (940 dp at most, 94% of the screen), from near the top, and only as tall as what
-    // the scripts draw (up to the screen's bottom edge, then it scrolls)
-    auto cond = place_again ? ImGuiCond_Always : ImGuiCond_FirstUseEver;
-    place_again = false;
-    const float w = std::min(io.DisplaySize.x * .94f, 940 * ui_scale), top = io.DisplaySize.y * .04f;
-    ImGui::SetNextWindowPos({io.DisplaySize.x * .5f, top}, cond, {.5f, 0});
-    float y = top;
-    if (auto *win = ImGui::FindWindowByName("###MOD UI")) y = win->Pos.y;
-    const float most = std::max(io.DisplaySize.y * .3f, io.DisplaySize.y * .98f - y);
-    ImGui::SetNextWindowSize({w, std::clamp(content_height, std::min(160 * ui_scale, most), most)});
-    ImGui::SetNextWindowBgAlpha(window_alpha);
-    // The settings menu's title: gold, with how many mods have controls
-    std::string title = "MOD UI";
-    if (sections) title += "  \u25C6  " + std::to_string(sections) + (sections == 1 ? " mod" : " mods");
-    title += "###MOD UI";
-    bool open = true;
-    ImGui::PushStyleColor(ImGuiCol_Text, rgb(0xE2B65C));
-    bool shown = ImGui::Begin(visible_text(title.c_str()), &open, ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoResize);
-    ImGui::PopStyleColor();
-    sections_drawn = 0;
-    if (shown) {
-      // Lines wrap at the window's edge: a phone's window is narrow, and scripts' long status lines ran off it
-      // (their own windows keep ImGui's default)
-      ImGui::PushTextWrapPos(0.0f);
-      draw_errors();
-      draw_ui();
-      ImGui::PopTextWrapPos();
-      content_height = ImGui::GetCursorPosY() - ImGui::GetStyle().ItemSpacing.y + ImGui::GetStyle().WindowPadding.y;
-      sections = sections_drawn;
-    }
-    ImGui::End();
-    if (!open) visible = false;
-  }
+  if (visible) draw_mod_menu(io);
   draw_frame();
   drawing = false;
   ImGui::Render();
@@ -1464,6 +1523,9 @@ extern "C" JNIEXPORT void JNICALL
 Java_io_github_iamwilmar_mhriseport_ModUi_nativeCreate(JNIEnv *, jclass,
                                                        jfloat scale) {
   std::lock_guard lock(mod_lua::lua_mutex());
+  finger = {};
+  nav_pane = settings_pane = 0;
+  pages.reveal = true;
   ui = ImGui::CreateContext();
   ImGui::SetCurrentContext(ui);
   auto &io = ImGui::GetIO();
@@ -1517,7 +1579,7 @@ Java_io_github_iamwilmar_mhriseport_ModUi_nativeScale(JNIEnv *, jclass, jfloat s
   std::lock_guard lock(mod_lua::lua_mutex());
   if (!ui || scale <= 0 || scale == ui_scale) return;
   ui_scale = scale;
-  place_again = true;
+  pages.reveal = true;
   restyle(scale);
   needs_render = true;
 }
@@ -1531,9 +1593,16 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_io_github_iamwilmar_mhriseport_ModUi_nativePending(JNIEnv *, jclass) {
   return needs_render.load();
 }
-extern "C" JNIEXPORT void JNICALL
-Java_io_github_iamwilmar_mhriseport_ModUi_nativeMenu(JNIEnv *, jclass, jboolean open) {
-  visible = open;
+extern "C" JNIEXPORT jlong JNICALL
+Java_io_github_iamwilmar_mhriseport_ModUi_nativeMenu(JNIEnv *, jclass, jboolean open, jlong saved) {
+  std::lock_guard lock(mod_lua::lua_mutex());
+  if (open) {
+    if (saved) pages.selected=static_cast<unsigned>(saved);
+    pages.reveal=true;
+    pages.errors=false;
+  }
+  visible=open;
+  return pages.selected;
 }
 extern "C" JNIEXPORT jboolean JNICALL
 Java_io_github_iamwilmar_mhriseport_ModUi_nativeMenuOpen(JNIEnv *, jclass) {
@@ -1586,10 +1655,30 @@ Java_io_github_iamwilmar_mhriseport_ModUi_nativeTouch(JNIEnv *, jclass,
   if (!ui)
     return;
   ImGui::SetCurrentContext(ui);
-  auto &io = ImGui::GetIO();
-  io.AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
-  io.AddMousePosEvent(x, y);
-  io.AddMouseButtonEvent(0, down);
+  auto &io=ImGui::GetIO();
+  auto mouse=[&](float mx,float my,bool pressed) {
+    io.AddMouseSourceEvent(ImGuiMouseSource_TouchScreen);
+    io.AddMousePosEvent(mx,my);
+    io.AddMouseButtonEvent(0,pressed);
+  };
+  if (finger.mode==rise_touch::Touch::Idle && down) {
+    ImGuiWindow *hit=nullptr;
+    if (visible && ui->FrameCount>0 && ui->OpenPopupStack.empty())
+      ImGui::FindHoveredWindowEx({x,y},true,&hit,nullptr);
+    // Keep the scrollbar, popups, game overlays and custom windows on native input.
+    const bool pane=hit && hit->Active && (hit->ID==nav_pane || hit->ID==settings_pane)
+        && hit->InnerRect.Contains({x,y}) && hit->ScrollMax.y>0;
+    finger.begin(x,y,pane ? hit->ID : 0);
+  }
+  auto scroll=[](unsigned id,float delta) {
+    if (id!=nav_pane && id!=settings_pane) return;
+    auto *win=ImGui::FindWindowByID(id);
+    if (!win || !win->Active) return;
+    const float start=win->ScrollTarget.y<FLT_MAX ? win->ScrollTarget.y : win->Scroll.y;
+    ImGui::SetScrollY(win,std::clamp(start+delta,0.f,win->ScrollMax.y));
+    needs_render=true;
+  };
+  finger.event(x,y,down,8.f*ui_scale,x<=-FLT_MAX/2 || y<=-FLT_MAX/2,mouse,scroll);
 }
 extern "C" JNIEXPORT void JNICALL
 Java_io_github_iamwilmar_mhriseport_ModUi_nativeChar(JNIEnv *, jclass,

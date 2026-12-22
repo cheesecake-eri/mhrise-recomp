@@ -403,6 +403,11 @@ speaks the LAN protocol of spacemeowx2's [ldn_mitm](https://github.com/spacemeow
 the Switch runs, and was informed by the LAN HLE in [nx2androidX](https://github.com/zFitness/nx2androidX)
 (GPL-3.0-or-later).
 
+The MOD UI's two-pane layout (a list of mods on the left, the chosen mod's controls on the right, the last one
+remembered), its Errors panel and its touch handling (a vertical drag scrolls a pane without pressing a row or
+moving a slider) are [progmaster9001](https://github.com/progmaster9001)'s work (pull request #159: `touch_menu.h`
+and its test, the MOD UI in `mod_ui.cpp`, `ModUi.java`), adapted here to keep long lines wrapping in the pane.
+
 PC prefabs in PC mods are handled the way [MHR Port Tool](https://github.com/klark231/mhr-port-tool) handles them
 (the Android rebuild of Silver KA's MHR Port Tool): dropped, with a model in a folder of its own moved to the standard
 folder its prefab names. The shader pack made on the phone and the shaders kept as the game uses them come from this

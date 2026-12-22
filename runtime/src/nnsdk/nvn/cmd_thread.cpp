@@ -132,9 +132,10 @@ uint8_t* reserve(uint32_t n) {
     return g_ring + pos;
 }
 // A sleeping consumer is woken once this much is waiting for it (or at any wait: wait_tail publishes and wakes), not
-// at every 4 KB: a wake is a syscall on the submit thread, the one the frame waits for. 64 KB is a few hundred calls,
-// a few tenths of a millisecond to record, so what the consumer still has to do when the submit waits stays small.
-constexpr uint64_t kWakeBatch = 64u << 10;
+// at every 4 KB: a wake is a syscall on the submit thread, the one the frame waits for. 16 KB is some tens of calls:
+// with 64 KB the submit thread spent 6.5 % of its time (the hunt profile) waiting at the end of a command buffer for
+// the consumer to record what it had been left.
+constexpr uint64_t kWakeBatch = 16u << 10;
 
 void commit(uint32_t n) {
     g_ph += n;

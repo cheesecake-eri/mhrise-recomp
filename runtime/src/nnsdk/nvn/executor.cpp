@@ -731,10 +731,17 @@ void force_level(Texture& t, uint32_t layer, uint32_t level, uint8_t why) {
 // lo que se pinta en la CPU), de más de 64 KB (hasta ahí content_hash ya las mira enteras), que caben en el staging, no
 // sparse (el streaming llega por MapVirtual y por niveles enteros, que la huella sí ve) y sin no_watch. Las de un nivel
 // desde su primera subida; las demás cuando ya han cambiado una vez.
-bool watch_candidate(const Texture& t, bool changed_before) {
+// more (<data>/watch_more, Settings → Performance → Watch memory for writes; off by default): compressed and mipmapped
+// textures too, from their first upload. Most of the game's textures are those, so most were checked with their print
+// every frame: in the hunt CPU profile, the prints of textures were 16 % of the submit thread and those of buffers 13 %.
+// A watched texture costs nothing until the CPU writes to it, and then its written levels are found exactly
+// (collect_texture_writes: per level, block format or not) and uploaded again; one rewritten whole 8 times in a row
+// stops being watched, as before.
+bool watch_candidate(const Texture& t, bool changed_before, bool more) {
     const size_t size = t.layout.total_size();
     if (t.gpu_written || t.no_watch || !t.storage || (t.desc.flags & 0x20) || size <= 64 * 1024 || size > kStagingChunk)
         return false;
+    if (more) return true;
     if (t.layout.block_w != 1 || t.layout.block_h != 1) return false;
     return changed_before || std::max(t.desc.levels, 1) == 1;
 }
@@ -1204,6 +1211,7 @@ public:
         return address < it->first + it->second.first ? it->first : 0;
     }
     std::string describe_memory(uint64_t address, uint64_t size);
+    bool read_photo(uint8_t* out, uint32_t width, uint32_t height);
     void wait_idle() {
         std::lock_guard lock(g_mutex);
         wait_all();
@@ -1330,6 +1338,7 @@ private:
     // cambió. true si alguna cambió de verdad.
     bool collect_texture_writes(Texture& t);
     bool watch_textures_ = true;  // interruptor no_texture_watch (read_flags): las de antes, por la huella muestreada
+    bool watch_more_ = false;     // interruptor watch_more (read_flags): texturas comprimidas y con mips, y vértices
     bool check_spread_ = false;   // interruptor spread_checks (read_flags): texturas y vértices estables, 1 de cada 4
     bool force_levels_ = true;    // interruptor no_force_levels (read_flags): WriteTexels vuelve a pasar por la huella
     uint64_t prof_forced_levels_ = 0, prof_forced_unseen_ = 0, prof_watched_textures_ = 0;  // perfil (ver upload)
@@ -4004,7 +4013,8 @@ void Executor::read_flags() {
     pso_stamp_on_ = !NVN_FLAG("no_pso_stamp");
     compute_skip_ = !NVN_FLAG("no_compute_skip");
     mirror_memo_ = !NVN_FLAG("no_mirror_memo");
-    buffer_cache_.watch = NVN_FLAG("watch_vertices");
+    watch_more_ = NVN_FLAG("watch_more");
+    buffer_cache_.watch = NVN_FLAG("watch_vertices") || watch_more_;
     buffer_cache_.front = !NVN_FLAG("no_vertex_front");
     watch_overlays_ = NVN_FLAG("watch_overlays");
     memo_pipeline_ = !NVN_FLAG("no_pipeline_memo");
@@ -5282,7 +5292,7 @@ void Executor::upload(Texture& t) {
     if (!t.uploaded) prof_texture_bytes_ += t.layout.total_size();  // DEPURACIÓN: memoria de texturas subidas
     // Vigilancia (ver watch_candidate), antes de leer la memoria: lo que la CPU escriba desde aquí salta y lo ve la próxima
     // revisión. Empezar a vigilar da todas las páginas por escritas: se sube entera una vez.
-    if (watch_textures_ && !t.watched && watch_candidate(t, t.level_hash_image == t.image && !t.level_hash.empty()) &&
+    if (watch_textures_ && !t.watched && watch_candidate(t, t.level_hash_image == t.image && !t.level_hash.empty(), watch_more_) &&
         nnsdk::watch::watchable(reinterpret_cast<uintptr_t>(t.storage), t.layout.total_size())) {
         t.watched = true;
         t.watch_keys.clear();
@@ -13939,6 +13949,47 @@ std::string Executor::describe_memory(uint64_t address, uint64_t size) {
     return out.empty() ? " nothing of ours (only the CPU's memory)" : out;
 }
 
+// The photo mode's picture, from the GPU (album.cpp): the game reads it on the CPU from its render target's memory,
+// block-linear, where the GPU's picture never goes (only linear textures go back: return_linear_textures), so the
+// photo came out black ("0.0% of its pixels not black"). Here the latest render target of the photo's size and a
+// 4-byte colour format the GPU wrote in the last 300 frames is copied back from the GPU, rows in order, as the game
+// would have read them deswizzled. false: none, or no staging.
+bool Executor::read_photo(uint8_t* out, uint32_t width, uint32_t height) {
+    std::lock_guard lock(g_mutex);
+    Texture* best = nullptr;
+    g_textures.find_if([&](const void*, Texture& t) {
+        const FormatInfo* f = format_info(t.desc.format);
+        if (t.image && t.gpu_written && t.desc.width == static_cast<int>(width) && t.desc.height == static_cast<int>(height) &&
+            f && f->block == 1 && f->bytes == 4 && !t.bcn && !t.astc && (t.aspect & VK_IMAGE_ASPECT_COLOR_BIT) &&
+            t.desc.samples <= 1 && !t.layout.levels.empty() && t.gpu_write_frame + 300 > frame_ &&
+            (!best || t.gpu_write_frame > best->gpu_write_frame))
+            best = &t;
+        return false;
+    });
+    if (!best) return false;
+    const VkDeviceSize row = VkDeviceSize{width} * 4;
+    begin();
+    flush_clears(best);
+    Staging::Alloc a = staging_->alloc(row * height, 16);
+    if (!a.data) {
+        finish();
+        return false;
+    }
+    barrier();
+    VkBufferImageCopy r{};
+    r.bufferOffset = a.offset;
+    r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    r.imageExtent = {width, height, 1};
+    note_gpu_work();
+    vkCmdCopyImageToBuffer(cmd_, best->image, VK_IMAGE_LAYOUT_GENERAL, a.buffer, 1, &r);
+    finish(true);
+    memcpy(out, a.data, row * height);
+    NVN_LOG("[album] foto desde la GPU: %ux%u formato 0x%x en %p (frame %llu de %llu)\n", width, height, best->desc.format,
+            static_cast<void*>(best->storage), static_cast<unsigned long long>(best->gpu_write_frame),
+            static_cast<unsigned long long>(frame_));
+    return true;
+}
+
 Executor g_executor;
 
 }  // namespace
@@ -13946,6 +13997,7 @@ Executor g_executor;
 std::string describe_memory(const void* p, size_t size) {
     return g_executor.describe_memory(reinterpret_cast<uint64_t>(p), size);
 }
+bool read_photo(uint8_t* out, uint32_t width, uint32_t height) { return g_executor.read_photo(out, width, height); }
 
 DropStats g_drop_stats;
 void prefetch_compute_pipeline(const ProgramStage& stage) { g_executor.prefetch_compute(stage); }

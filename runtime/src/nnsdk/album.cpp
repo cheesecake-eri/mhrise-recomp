@@ -18,6 +18,7 @@
 
 namespace nvn {
 std::string describe_memory(const void* p, size_t size);
+bool read_photo(uint8_t* out, uint32_t width, uint32_t height);  // executor.cpp
 }
 
 namespace nn::account {
@@ -96,6 +97,14 @@ Result save(const void* image, size_t size, ImageSize image_size) {
     for (size_t k = 0; k < size_t(kWidth) * kHeight * 4; k += 4) lit += (px[k] | px[k + 1] | px[k + 2]) != 0;
     printf("[album] photo %p (%zu bytes): %.1f%% of its pixels not black;%s\n", image, size,
            100.0 * double(lit) / (double(kWidth) * kHeight), nvn::describe_memory(image, size).c_str());
+    // Black (under 1 % lit): the game read its render target's memory, where the GPU's picture isn't. The picture from
+    // the GPU instead (the latest 1280x720 render target), so the saved photo is what the game showed.
+    std::vector<uint8_t> from_gpu;
+    if (lit * 100 < size_t(kWidth) * kHeight) {
+        from_gpu.resize(size_t(kWidth) * kHeight * 4);
+        if (nvn::read_photo(from_gpu.data(), kWidth, kHeight)) image = from_gpu.data();
+        else printf("[album] no render target of the photo's size from the GPU: saved as the game gave it\n");
+    }
     const time_t now = time(nullptr);
     tm local{};
     localtime_r(&now, &local);

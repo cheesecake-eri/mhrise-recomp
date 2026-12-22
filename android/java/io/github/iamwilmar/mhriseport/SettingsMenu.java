@@ -716,6 +716,12 @@ final class SettingsMenu {
                         + "look wrong with it. Applies at once.",
                         "连续读取同一批大型游戏缓冲区（本帧已复制到 GPU）的绘制，复用上一次的缓冲区绑定。默认开启；若模型闪烁或异常可关闭。立即生效。"),
                 "no_mirror_memo", true);
+        flag(tr("Watch memory for writes", "监视内存写入"),
+                tr("Compressed and mipmapped textures, and models, are watched for the game's writes instead of being "
+                        + "checked every frame (about a quarter of the submit thread's time in a hunt). Experimental, off by "
+                        + "default: if a texture or icon shows stale or flashes, turn it off. Applies at the next start.",
+                        "压缩及带多级纹理的贴图和模型改为监视游戏的写入，而不是每帧检查（狩猎时约占提交线程四分之一的时间）。实验性，默认关闭：若贴图或图标显示旧内容或闪烁，请关闭。下次启动生效。"),
+                "watch_more", false);
         header(tr("GPU work", "GPU 负载"));
         flag(tr("Skip empty GPU barriers", "跳过空 GPU 屏障"),
                 tr("About half of the GPU's full stops in a frame come right after another one with nothing in between, and "
@@ -2665,7 +2671,7 @@ final class SettingsMenu {
     // Every switch the menu has ever written as its own file, so Restore default settings clears old folders too.
     private static final String[] SWITCHES = {
         "ldn_mitm", "ldn_diagnostics",
-        "60fps", "adreno_turbo", "fast_textures", "cutout", "system_bars", "cool_down", "no_hud_heat", "no_tight_barriers", "tight_barriers", "barrier_bits", "int_attribs", "gpu_unswizzle", "async_present", "pipeline_threads_1", "pipeline_threads_3", "pipeline_threads_4", "fg_target_60", "fg_target_90", "fg_target_120", "dynamic_state", "vertex_input_state",
+        "watch_more", "60fps", "adreno_turbo", "fast_textures", "cutout", "system_bars", "cool_down", "no_hud_heat", "no_tight_barriers", "tight_barriers", "barrier_bits", "int_attribs", "gpu_unswizzle", "async_present", "pipeline_threads_1", "pipeline_threads_3", "pipeline_threads_4", "fg_target_60", "fg_target_90", "fg_target_120", "dynamic_state", "vertex_input_state",
         "no_dynamic_state", "astc_cache_in_data_folder", "spirv_cache_in_data_folder", "bc_astc", "aspect_16_10", "aspect_21_9", "aspect_4_3", "aspect_stretch", "stretch_16_9", "hud_stretch", "no_native_aspect", "bindless_arrays", "breadcrumbs",
         "capture_button", "count_check", "depth_gequal", "dock_mode", "effects_lower", "effects_lowest", "fast_depth", "fps_20", "fps_25", "fps_40",
         "fps_45", "fps_90", "fps_120", "gpu_occlusion", "hud_battery", "hud_cpu", "hud_frametime", "hud_gpu", "hud_ram", "hud_shaders", "no_hud_battery", "no_hud_cpu",
