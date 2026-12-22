@@ -131,11 +131,22 @@ uint8_t* reserve(uint32_t n) {
     if (g_ph + n - g_tail.load(std::memory_order_acquire) > kRing) wait_tail(g_ph + n - kRing);
     return g_ring + pos;
 }
+// A sleeping consumer is woken once this much is waiting for it (or at any wait: wait_tail publishes and wakes), not
+// at every 4 KB: a wake is a syscall on the submit thread, the one the frame waits for. 64 KB is a few hundred calls,
+// a few tenths of a millisecond to record, so what the consumer still has to do when the submit waits stays small.
+constexpr uint64_t kWakeBatch = 64u << 10;
+
 void commit(uint32_t n) {
     g_ph += n;
     g_calls.fetch_add(1, std::memory_order_relaxed);
-    // (published every few calls and at every wait; a draw is published with what precedes it)
-    if ((g_ph & 0xfff) < n || g_csleep.load(std::memory_order_relaxed)) publish();
+    // (published every 4 KB and at every wait; a draw is published with what precedes it)
+    if ((g_ph & 0xfff) < n) {
+        g_head.store(g_ph);
+        if (g_csleep.load() && g_ph - g_tail.load(std::memory_order_relaxed) >= kWakeBatch) {
+            g_cseq.fetch_add(1, std::memory_order_release);
+            futex_wake(&g_cseq);
+        }
+    }
 }
 
 // Whether this call is deferred: into the command buffer the thread records. Whichever thread makes it: the executor
@@ -696,11 +707,15 @@ void consumer() {
     for (;;) {
         uint64_t head = g_head.load(std::memory_order_acquire);
         if (head == tail) {
+            // A short spin (a few µs, the CPU's yield hint between looks), then sleep until woken (commit, at kWakeBatch,
+            // or a wait). It spun up to 4000 times with sched_yield before: the CPU profile of a hunt had 88 % of this
+            // thread's time in sched_yield, most of a big core (650-800 ms/s) spent waiting, heating the phone the
+            // frame rate depends on.
             bool got = false;
-            for (int spin = 0; spin < 4000 && !got; spin++) {
+            for (int spin = 0; spin < 256 && !got; spin++) {
                 head = g_head.load(std::memory_order_acquire);
                 got = head != tail;
-                if (!got && spin > 64) std::this_thread::yield();
+                if (!got) asm volatile("yield" ::: "memory");
             }
             if (!got) {
                 const uint32_t seq = g_cseq.load(std::memory_order_acquire);

@@ -63,6 +63,7 @@ std::atomic<size_t> g_count{0};
 std::atomic<bool> g_on{false};
 pid_t g_tids[kMaxThreads];
 int g_slots = 0;
+long hz_ = 100;  // clock ticks a second (/proc's utime and stime)
 
 bool read_word(uint64_t address, uint64_t* out) {
     iovec local{out, 8}, remote{reinterpret_cast<void*>(address), 8};
@@ -307,8 +308,10 @@ void report(const std::vector<ThreadCpu>& chosen, size_t count) {
             if (v.size() > kTop) v.resize(kTop);
             return v;
         };
-        printf("[perfil cpu] %s (tid %d): %u muestras de 1 ms de CPU en %d s (%.0f ms/s)\n", chosen[slot].name.c_str(),
-               chosen[slot].tid, total, kWindowSeconds, total / double(kWindowSeconds));
+        // (a CPU timer is checked at the scheduler's tick, so 1 ms timers come as one signal per tick: fewer samples
+        // than milliseconds, each worth the same; the share is what counts. The CPU use is from /proc, before the window.)
+        printf("[perfil cpu] %s (tid %d): %u muestras en %d s, %.0f ms/s de CPU\n", chosen[slot].name.c_str(), chosen[slot].tid,
+               total, kWindowSeconds, chosen[slot].ticks * 1000.0 / hz_);
         for (const auto& [n, key] : top(self))
             printf("[perfil cpu]   propio %5.1f%%  %s\n", 100.0 * n / total, names[key].c_str());
         for (const auto& [n, key] : top(incl))
@@ -322,6 +325,7 @@ void profile_window() {
     sleep(1);
     const std::vector<ThreadCpu> after = threads_now();
     const long hz = sysconf(_SC_CLK_TCK) > 0 ? sysconf(_SC_CLK_TCK) : 100;
+    hz_ = hz;
     std::vector<ThreadCpu> chosen;
     for (const ThreadCpu& a : after)
         for (const ThreadCpu& b : before)
