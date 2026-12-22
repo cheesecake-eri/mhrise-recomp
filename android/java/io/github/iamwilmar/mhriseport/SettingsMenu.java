@@ -607,11 +607,14 @@ final class SettingsMenu {
         File builtin = new File(folder, "fg_builtin");
         // MAKO-FG (experimental, lsfg/mako.cpp): the player's own copy of the released model in <game folder>/mako
         File makoFlag = new File(folder, "fg_mako");
+        // LSFG 4.0 (lsfg/chain40.cpp): Lossless Scaling's newer model, in the Lossless.dll of Lossless Scaling 4.0
+        File lsfg40 = new File(folder, "lsfg_model_40");
         boolean makoFiles = false;
         for (File m : new File[] {new File(folder, "mako"), new File(folder, "mako/model")})
             makoFiles |= new File(m, "weights.bin").isFile() && new File(m, "transport.spv").isFile();
         boolean mako = makoFiles && makoFlag.exists();
         boolean own = !dll.isFile() || builtin.exists() || mako;
+        boolean four = !own && lsfg40.exists();
         header(tr("Frame generation", "帧生成"));
         note(tr("Shows about twice the game's fps (30 → 60) by making a picture between each two of the game's. With your own "
                 + "Lossless.dll (from Lossless Scaling on Steam, Windows: in the program's folder; not included with the "
@@ -621,15 +624,23 @@ final class SettingsMenu {
         if (dll.isFile() || makoFiles) {
             // The choices there are: Lossless Scaling with a Lossless.dll, the built-in one always, MAKO-FG with its files
             java.util.List<String> kinds = new java.util.ArrayList<>();
-            java.util.List<Integer> ids = new java.util.ArrayList<>();  // 0 Lossless Scaling, 1 built-in, 2 MAKO-FG
-            if (dll.isFile()) { kinds.add("Lossless Scaling"); ids.add(0); }
+            java.util.List<Integer> ids = new java.util.ArrayList<>();  // 0 Lossless Scaling 3.1, 1 built-in, 2 MAKO-FG, 3 LSFG 4.0
+            if (dll.isFile()) {
+                kinds.add("Lossless Scaling 3.1"); ids.add(0);
+                kinds.add(tr("Lossless Scaling 4.0 (experimental)", "Lossless Scaling 4.0（实验性）")); ids.add(3);
+            }
             kinds.add(tr("Built-in", "内置")); ids.add(1);
             if (makoFiles) { kinds.add(tr("MAKO-FG (experimental)", "MAKO-FG（实验性）")); ids.add(2); }
-            int current = ids.indexOf(mako ? 2 : own ? 1 : 0);
+            int current = ids.indexOf(mako ? 2 : own ? 1 : four ? 3 : 0);
             String help = "";
             if (dll.isFile())
                 help += tr("Lossless Scaling: sharper, heavier on the GPU (Lossless.dll, ", "Lossless Scaling 画质更清晰，GPU 开销也更大（Lossless.dll，")
                         + String.format(java.util.Locale.ROOT, "%.1f MB", dll.length() / 1048576.0) + tr("). ", "）。");
+            if (dll.isFile())
+                help += tr("Lossless Scaling 4.0: its newer model, steadier in motion and heavier still; needs the Lossless.dll of "
+                        + "Lossless Scaling 4.0 or later (its default Steam branch). If the DLL doesn't have it or the GPU can't "
+                        + "run it, 3.1 is used. ", "Lossless Scaling 4.0：新版模型，运动画面更稳定，GPU 开销更大；需要 Lossless Scaling 4.0 "
+                        + "或更新版本（Steam 默认分支）的 Lossless.dll。DLL 不含此模型或 GPU 无法运行时改用 3.1。");
             help += tr("Built-in: lighter, runs on any GPU. ", "内置算法较轻量，适用于各种 GPU。");
             if (makoFiles)
                 help += tr("MAKO-FG: a learned blend with Bloodframe's motion search, tried on few phones (if it can't run, the "
@@ -641,6 +652,8 @@ final class SettingsMenu {
                 else Drivers.deleteTree(builtin);
                 if (id == 2) makoFlag.mkdirs();
                 else Drivers.deleteTree(makoFlag);
+                if (id == 3) lsfg40.mkdirs();
+                else Drivers.deleteTree(lsfg40);
             });
         }
         if (!makoFiles)
@@ -718,10 +731,10 @@ final class SettingsMenu {
                 "no_mirror_memo", true);
         flag(tr("Watch memory for writes", "监视内存写入"),
                 tr("Compressed and mipmapped textures, and models, are watched for the game's writes instead of being "
-                        + "checked every frame (about a quarter of the submit thread's time in a hunt). Experimental, off by "
-                        + "default: if a texture or icon shows stale or flashes, turn it off. Applies at the next start.",
-                        "压缩及带多级纹理的贴图和模型改为监视游戏的写入，而不是每帧检查（狩猎时约占提交线程四分之一的时间）。实验性，默认关闭：若贴图或图标显示旧内容或闪烁，请关闭。下次启动生效。"),
-                "watch_more", false);
+                        + "checked every frame (about a quarter of the submit thread's time in a hunt). On by default: if a "
+                        + "texture or icon shows stale or flashes, turn it off. Applies at the next start.",
+                        "压缩及带多级纹理的贴图和模型改为监视游戏的写入，而不是每帧检查（狩猎时约占提交线程四分之一的时间）。默认开启：若贴图或图标显示旧内容或闪烁，请关闭。下次启动生效。"),
+                "no_watch_more", true);
         header(tr("GPU work", "GPU 负载"));
         flag(tr("Skip empty GPU barriers", "跳过空 GPU 屏障"),
                 tr("About half of the GPU's full stops in a frame come right after another one with nothing in between, and "
@@ -2671,7 +2684,7 @@ final class SettingsMenu {
     // Every switch the menu has ever written as its own file, so Restore default settings clears old folders too.
     private static final String[] SWITCHES = {
         "ldn_mitm", "ldn_diagnostics",
-        "watch_more", "60fps", "adreno_turbo", "fast_textures", "cutout", "system_bars", "cool_down", "no_hud_heat", "no_tight_barriers", "tight_barriers", "barrier_bits", "int_attribs", "gpu_unswizzle", "async_present", "pipeline_threads_1", "pipeline_threads_3", "pipeline_threads_4", "fg_target_60", "fg_target_90", "fg_target_120", "dynamic_state", "vertex_input_state",
+        "watch_more", "no_watch_more", "60fps", "adreno_turbo", "fast_textures", "cutout", "system_bars", "cool_down", "no_hud_heat", "no_tight_barriers", "tight_barriers", "barrier_bits", "int_attribs", "gpu_unswizzle", "async_present", "pipeline_threads_1", "pipeline_threads_3", "pipeline_threads_4", "fg_target_60", "fg_target_90", "fg_target_120", "dynamic_state", "vertex_input_state",
         "no_dynamic_state", "astc_cache_in_data_folder", "spirv_cache_in_data_folder", "bc_astc", "aspect_16_10", "aspect_21_9", "aspect_4_3", "aspect_stretch", "stretch_16_9", "hud_stretch", "no_native_aspect", "bindless_arrays", "breadcrumbs",
         "capture_button", "count_check", "depth_gequal", "dock_mode", "effects_lower", "effects_lowest", "fast_depth", "fps_20", "fps_25", "fps_40",
         "fps_45", "fps_90", "fps_120", "gpu_occlusion", "hud_battery", "hud_cpu", "hud_frametime", "hud_gpu", "hud_ram", "hud_shaders", "no_hud_battery", "no_hud_cpu",

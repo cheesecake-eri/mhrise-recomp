@@ -742,7 +742,7 @@ void note_device_lost() {
         NVN_LOG("la GPU se perdió (VK_ERROR_DEVICE_LOST): nada de lo que se dibuje desde aquí se verá; se avisa al jugador\n");
 }
 
-// more (<data>/watch_more, Settings → Performance → Watch memory for writes; off by default): compressed and mipmapped
+// more (Settings → Performance → Watch memory for writes; on by default, <data>/no_watch_more turns it off): compressed and mipmapped
 // textures too, from their first upload. Most of the game's textures are those, so most were checked with their print
 // every frame: in the hunt CPU profile, the prints of textures were 16 % of the submit thread and those of buffers 13 %.
 // A watched texture costs nothing until the CPU writes to it, and then its written levels are found exactly
@@ -4058,7 +4058,7 @@ void Executor::read_flags() {
     pso_stamp_on_ = !NVN_FLAG("no_pso_stamp");
     compute_skip_ = !NVN_FLAG("no_compute_skip");
     mirror_memo_ = !NVN_FLAG("no_mirror_memo");
-    watch_more_ = NVN_FLAG("watch_more");
+    watch_more_ = !NVN_FLAG("no_watch_more");  // on by default since 1.0.140 (watch_more: the old switch, now the default)
     buffer_cache_.watch = NVN_FLAG("watch_vertices") || watch_more_;
     buffer_cache_.front = !NVN_FLAG("no_vertex_front");
     watch_overlays_ = NVN_FLAG("watch_overlays");

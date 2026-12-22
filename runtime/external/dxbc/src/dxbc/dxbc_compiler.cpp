@@ -4,6 +4,14 @@ namespace dxvk {
 
   constexpr uint32_t Icb_BindingSlotId   = 14;
   constexpr uint32_t Icb_MaxBakedDwords  = 64;
+
+  // (MH Rise port: the GLSL450 memory model instead of Vulkan's, which needs vulkanMemoryModel, a Vulkan 1.2
+  // feature, and which the frame generator's audit refuses. Without it: barriers carry no availability or
+  // visibility semantics (GLSL450's barriers make memory available and visible by themselves), Device scope
+  // stands in for QueueFamily, and SpirvModule drops the access operands that only that model has.)
+  constexpr uint32_t Glsl450_MakeAvailable = 0u;
+  constexpr uint32_t Glsl450_MakeVisible   = 0u;
+  constexpr uint32_t Glsl450_QueueFamily   = spv::ScopeDevice;
   
   DxbcCompiler::DxbcCompiler(
     const std::string&        fileName,
@@ -31,12 +39,10 @@ namespace dxvk {
       nullptr);
 
     // Set the memory model. This is the same for all shaders.
-    m_module.enableCapability(
-      spv::CapabilityVulkanMemoryModel);
-
+    // (MH Rise port: GLSL450, see Glsl450_* above)
     m_module.setMemoryModel(
       spv::AddressingModelLogical,
-      spv::MemoryModelVulkan);
+      spv::MemoryModelGLSL450);
     
     // Make sure our interface registers are clear
     for (uint32_t i = 0; i < DxbcMaxInterfaceRegs; i++) {
@@ -1554,7 +1560,7 @@ namespace dxvk {
       arrayId);
 
     m_module.setDebugName(m_icbArray, "icb");
-    m_module.decorate(m_icbArray, spv::DecorationNonWritable);
+    // (MH Rise port: NonWritable on a Private variable needs SPIR-V 1.4, so the 1.3 module goes without it)
 
     m_icbComponents = componentCount;
     m_icbSize = dwordCount / 4u;
@@ -2415,7 +2421,7 @@ namespace dxvk {
     uint32_t semantics = 0;
     
     if (isUav) {
-      scope     = spv::ScopeQueueFamily;
+      scope     = Glsl450_QueueFamily;
       semantics = spv::MemorySemanticsAcquireReleaseMask;
 
       semantics |= isSsbo
@@ -2546,7 +2552,7 @@ namespace dxvk {
       1, &zeroId);
     
     // Define memory scope and semantics based on the operands
-    uint32_t scope     = spv::ScopeQueueFamily;
+    uint32_t scope     = Glsl450_QueueFamily;
     uint32_t semantics = spv::MemorySemanticsUniformMemoryMask
                        | spv::MemorySemanticsAcquireReleaseMask;
     
@@ -2601,8 +2607,8 @@ namespace dxvk {
       memoryScope      = spv::ScopeWorkgroup;
       memorySemantics |= spv::MemorySemanticsWorkgroupMemoryMask
                       |  spv::MemorySemanticsAcquireReleaseMask
-                      |  spv::MemorySemanticsMakeAvailableMask
-                      |  spv::MemorySemanticsMakeVisibleMask;
+                      |  Glsl450_MakeAvailable
+                      |  Glsl450_MakeVisible;
     }
     
     if (flags.test(DxbcSyncFlag::UavMemoryGroup)) {
@@ -2610,12 +2616,12 @@ namespace dxvk {
       memorySemantics |= spv::MemorySemanticsImageMemoryMask
                       |  spv::MemorySemanticsUniformMemoryMask
                       |  spv::MemorySemanticsAcquireReleaseMask
-                      |  spv::MemorySemanticsMakeAvailableMask
-                      |  spv::MemorySemanticsMakeVisibleMask;
+                      |  Glsl450_MakeAvailable
+                      |  Glsl450_MakeVisible;
     }
     
     if (flags.test(DxbcSyncFlag::UavMemoryGlobal)) {
-      memoryScope      = spv::ScopeQueueFamily;
+      memoryScope      = Glsl450_QueueFamily;
 
       if (m_programInfo.type() == DxbcProgramType::ComputeShader && !m_hasGloballyCoherentUav)
         memoryScope    = spv::ScopeWorkgroup;
@@ -2623,8 +2629,8 @@ namespace dxvk {
       memorySemantics |= spv::MemorySemanticsImageMemoryMask
                       |  spv::MemorySemanticsUniformMemoryMask
                       |  spv::MemorySemanticsAcquireReleaseMask
-                      |  spv::MemorySemanticsMakeAvailableMask
-                      |  spv::MemorySemanticsMakeVisibleMask;
+                      |  Glsl450_MakeAvailable
+                      |  Glsl450_MakeVisible;
     }
     
     if (executionScope != spv::ScopeInvocation) {
@@ -3497,9 +3503,19 @@ namespace dxvk {
     // If the mip level is out of bounds, D3D requires us to return
     // zero before applying modifiers, whereas SPIR-V is undefined,
     // so we need to fix it up manually here.
+    // (MH Rise port: below SPIR-V 1.4 a vector select needs a condition as wide as its result: the comparison
+    // replicated)
+    uint32_t inBounds = m_module.opULessThan(m_module.defBoolType(), mipLod.id, imageLevels.id);
+
+    if (imageSize.type.ccount > 1) {
+      const std::array<uint32_t, 4> lanes = { inBounds, inBounds, inBounds, inBounds };
+      inBounds = m_module.opCompositeConstruct(
+        getVectorTypeId({ DxbcScalarType::Bool, imageSize.type.ccount }),
+        imageSize.type.ccount, lanes.data());
+    }
+
     imageSize.id = m_module.opSelect(getVectorTypeId(imageSize.type),
-      m_module.opULessThan(m_module.defBoolType(), mipLod.id, imageLevels.id),
-      imageSize.id, emitBuildZeroVector(imageSize.type).id);
+      inBounds, imageSize.id, emitBuildZeroVector(imageSize.type).id);
 
     // Convert intermediates to the requested type
     if (returnType == DxbcScalarType::Float32) {
@@ -6343,8 +6359,8 @@ namespace dxvk {
         m_module.constu32(spv::ScopeWorkgroup),
         m_module.constu32(spv::MemorySemanticsWorkgroupMemoryMask
                         | spv::MemorySemanticsAcquireReleaseMask
-                        | spv::MemorySemanticsMakeAvailableMask
-                        | spv::MemorySemanticsMakeVisibleMask));
+                        | Glsl450_MakeAvailable
+                        | Glsl450_MakeVisible));
     }
   }
 
@@ -7513,8 +7529,8 @@ namespace dxvk {
     uint32_t semanticId = m_module.constu32(
       spv::MemorySemanticsOutputMemoryMask |
       spv::MemorySemanticsAcquireReleaseMask |
-      spv::MemorySemanticsMakeAvailableMask |
-      spv::MemorySemanticsMakeVisibleMask);
+      Glsl450_MakeAvailable |
+      Glsl450_MakeVisible);
     
     m_module.opControlBarrier(exeScopeId, memScopeId, semanticId);
   }
@@ -7944,13 +7960,13 @@ namespace dxvk {
     if (insertBarrier && m_controlFlowBlocks.empty() && m_topLevelIsUniform) {
       m_module.opControlBarrier(
         m_module.constu32(spv::ScopeWorkgroup),
-        m_module.constu32(m_hasGloballyCoherentUav ? spv::ScopeQueueFamily : spv::ScopeWorkgroup),
+        m_module.constu32(m_hasGloballyCoherentUav ? Glsl450_QueueFamily : spv::ScopeWorkgroup),
         m_module.constu32(spv::MemorySemanticsWorkgroupMemoryMask
                         | spv::MemorySemanticsImageMemoryMask
                         | spv::MemorySemanticsUniformMemoryMask
                         | spv::MemorySemanticsAcquireReleaseMask
-                        | spv::MemorySemanticsMakeAvailableMask
-                        | spv::MemorySemanticsMakeVisibleMask));
+                        | Glsl450_MakeAvailable
+                        | Glsl450_MakeVisible));
 
       m_uavWrMask = 0u;
       m_uavRdMask = 0u;
@@ -8130,7 +8146,7 @@ namespace dxvk {
      && (m_analysis->uavInfos[registerId].accessFlags & VK_ACCESS_SHADER_WRITE_BIT)) {
       m_hasGloballyCoherentUav = true;
       m_hasRasterizerOrderedUav = true;
-      return spv::ScopeQueueFamily;
+      return Glsl450_QueueFamily;
     }
 
     // Ignore any resources that can't both be read and written in
@@ -8143,7 +8159,7 @@ namespace dxvk {
     // coherent across multiple workgroups of the same dispatch
     if (flags.test(DxbcUavFlag::GloballyCoherent)) {
       m_hasGloballyCoherentUav = true;
-      return spv::ScopeQueueFamily;
+      return Glsl450_QueueFamily;
     }
 
     // In compute shaders, UAVs are implicitly workgroup coherent,

@@ -541,6 +541,12 @@ bool initialize_resident(const Module &main, const fs::path &directory,
       search += ";";
     search += dir + "/?.lua;" + dir + "/?/init.lua";
   }
+  // The libraries the app brings (BuiltInLua.java: yun-wulian's yun_modules in <files>/reframework/lib), after
+  // every mod's own autorun, so a newer copy in a mod is the one required
+  {
+    const auto lib = (directory.parent_path() / "lib").string();
+    search += ";" + lib + "/?.lua;" + lib + "/?/init.lua";
+  }
   lua_pushstring(L, search.c_str());
   lua_setfield(L, -2, "path");
   lua_getfield(L, -1, "searchers");

@@ -259,7 +259,37 @@ final class ModFiles {
     // REFramework plugins the port does the work of itself: Quest Loader (quest_loader.cpp; quest icon mappings too) and
     // FirstNatives (it lets the PC game read a mod's new files from loose natives folders; here they're packed into the
     // patch .pak instead)
-    static final Set<String> BUILT_IN_PLUGINS = new HashSet<>(Arrays.asList("risequestloader.dll", "firstnatives.dll"));
+    static final Set<String> BUILT_IN_PLUGINS =
+            new HashSet<>(Arrays.asList("risequestloader.dll", "firstnatives.dll", "valor_file_manager.dll"));
+
+    // Mods whose own plugin copies their game files into natives/ while the game runs (Valor Long Sword's
+    // valor_file_manager.dll copies valor/natives_backup/ there when the mod is on, for FirstNatives to read): the port
+    // can't run the plugin, so those files go in as the mod's natives/ from the start, converted like any PC files.
+    // Turning the mod off in the port's Mods menu takes them out, as turning it off in the mod's menu did on PC.
+    static final Map<String, String> FILE_MANAGER_FOLDERS = java.util.Collections.singletonMap("valor_file_manager.dll", "valor/natives_backup/");
+
+    static Map<String, File> fileManagerNatives(Map<String, File> files) {
+        String folder = null;
+        for (String n : files.keySet()) {
+            String l = n.toLowerCase(Locale.ROOT);
+            String f = FILE_MANAGER_FOLDERS.get(l.substring(l.lastIndexOf('/') + 1));
+            if (f != null) folder = f;
+        }
+        if (folder == null) return files;
+        boolean hasNatives = files.keySet().stream().anyMatch(n -> n.matches("(?i)(?:.*/)?natives/(?:stm|nsw)/.+"));
+        Map<String, File> out = new LinkedHashMap<>();
+        int moved = 0;
+        for (Map.Entry<String, File> e : files.entrySet()) {
+            String n = e.getKey(), l = n.toLowerCase(Locale.ROOT);
+            int at = l.indexOf(folder);
+            if (at >= 0 && (at == 0 || l.charAt(at - 1) == '/') && !hasNatives) {
+                out.put(n.substring(0, at) + "natives/" + n.substring(at + folder.length()), e.getValue());
+                moved++;
+            } else out.put(n, e.getValue());
+        }
+        if (moved > 0) android.util.Log.i("MHRisePort", "mod: " + moved + " files of " + folder + " taken as its natives/");
+        return out;
+    }
 
     // An archive with only FirstNatives in it: nothing goes wrong, there's just nothing the port needs from it
     static final class NothingToAdd extends IOException {
@@ -327,6 +357,7 @@ final class ModFiles {
             throws IOException {
         File dest = freeDir(data, folderName(filename, "Mod"));
         lastImported = dest;
+        files = fileManagerNatives(files);
         File staged = new File(work, "ready");
         Files.createDirectory(staged.toPath());
         // A .pak on its own (not in a romfs folder) is told apart by what's in it. A Switch one holds the Switch game's
