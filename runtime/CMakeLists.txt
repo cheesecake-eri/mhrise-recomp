@@ -60,6 +60,7 @@ add_library(nnsdk SHARED
   src/nnsdk/nvn/memory.cpp
   src/nnsdk/nvn/layout.cpp
   src/nnsdk/nvn/lsfg/chain.cpp
+  src/nnsdk/nvn/lsfg/chain40.cpp
   src/nnsdk/nvn/lsfg/dll.cpp
   src/nnsdk/nvn/lsfg/dxbc.cpp
   src/nnsdk/nvn/lsfg/framegen.cpp

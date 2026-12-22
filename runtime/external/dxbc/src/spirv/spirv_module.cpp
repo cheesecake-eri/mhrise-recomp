@@ -3911,88 +3911,93 @@ namespace dxvk {
   }
   
   
+  // (MH Rise port: the GLSL450 memory model, dxbc_compiler.cpp: the operands only the Vulkan memory model has are
+  // left out as the module is written)
+  static uint32_t glsl450MemoryFlags(uint32_t flags) {
+    return flags & ~(uint32_t(spv::MemoryAccessMakePointerAvailableMask)
+                   | uint32_t(spv::MemoryAccessMakePointerVisibleMask)
+                   | uint32_t(spv::MemoryAccessNonPrivatePointerMask));
+  }
+
+  static uint32_t glsl450ImageFlags(uint32_t flags) {
+    return flags & ~(uint32_t(spv::ImageOperandsMakeTexelAvailableMask)
+                   | uint32_t(spv::ImageOperandsMakeTexelVisibleMask)
+                   | uint32_t(spv::ImageOperandsNonPrivateTexelMask));
+  }
+
+
   uint32_t SpirvModule::getMemoryOperandWordCount(
     const SpirvMemoryOperands&    op) const {
+    const uint32_t flags = glsl450MemoryFlags(op.flags);
     const uint32_t result
-      = ((op.flags & spv::MemoryAccessAlignedMask)              ? 1 : 0)
-      + ((op.flags & spv::MemoryAccessMakePointerAvailableMask) ? 1 : 0)
-      + ((op.flags & spv::MemoryAccessMakePointerVisibleMask)   ? 1 : 0);
+      = ((flags & spv::MemoryAccessAlignedMask) ? 1 : 0);
 
-    return op.flags ? result + 1 : 0;
+    return flags ? result + 1 : 0;
   }
 
 
   void SpirvModule::putMemoryOperands(
     const SpirvMemoryOperands&    op) {
-    if (op.flags) {
-      m_code.putWord(op.flags);
+    const uint32_t flags = glsl450MemoryFlags(op.flags);
 
-      if (op.flags & spv::MemoryAccessAlignedMask)
+    if (flags) {
+      m_code.putWord(flags);
+
+      if (flags & spv::MemoryAccessAlignedMask)
         m_code.putWord(op.alignment);
-
-      if (op.flags & spv::MemoryAccessMakePointerAvailableMask)
-        m_code.putWord(op.makeAvailable);
-
-      if (op.flags & spv::MemoryAccessMakePointerVisibleMask)
-        m_code.putWord(op.makeVisible);
     }
   }
 
 
   uint32_t SpirvModule::getImageOperandWordCount(const SpirvImageOperands& op) const {
     // Each flag may add one or more operands
+    const uint32_t flags = glsl450ImageFlags(op.flags);
     const uint32_t result
-      = ((op.flags & spv::ImageOperandsBiasMask)                ? 1 : 0)
-      + ((op.flags & spv::ImageOperandsLodMask)                 ? 1 : 0)
-      + ((op.flags & spv::ImageOperandsConstOffsetMask)         ? 1 : 0)
-      + ((op.flags & spv::ImageOperandsGradMask)                ? 2 : 0)
-      + ((op.flags & spv::ImageOperandsOffsetMask)              ? 1 : 0)
-      + ((op.flags & spv::ImageOperandsConstOffsetsMask)        ? 1 : 0)
-      + ((op.flags & spv::ImageOperandsSampleMask)              ? 1 : 0)
-      + ((op.flags & spv::ImageOperandsMinLodMask)              ? 1 : 0)
-      + ((op.flags & spv::ImageOperandsMakeTexelAvailableMask)  ? 1 : 0)
-      + ((op.flags & spv::ImageOperandsMakeTexelVisibleMask)    ? 1 : 0);
+      = ((flags & spv::ImageOperandsBiasMask)                ? 1 : 0)
+      + ((flags & spv::ImageOperandsLodMask)                 ? 1 : 0)
+      + ((flags & spv::ImageOperandsConstOffsetMask)         ? 1 : 0)
+      + ((flags & spv::ImageOperandsGradMask)                ? 2 : 0)
+      + ((flags & spv::ImageOperandsOffsetMask)              ? 1 : 0)
+      + ((flags & spv::ImageOperandsConstOffsetsMask)        ? 1 : 0)
+      + ((flags & spv::ImageOperandsSampleMask)              ? 1 : 0)
+      + ((flags & spv::ImageOperandsMinLodMask)              ? 1 : 0);
     
     // Add a DWORD for the operand mask if it is non-zero
-    return op.flags ? result + 1 : 0;
+    return flags ? result + 1 : 0;
   }
   
   
   void SpirvModule::putImageOperands(const SpirvImageOperands& op) {
-    if (op.flags) {
-      m_code.putWord(op.flags);
+    const uint32_t flags = glsl450ImageFlags(op.flags);
+
+    if (flags) {
+      m_code.putWord(flags);
       
-      if (op.flags & spv::ImageOperandsBiasMask)
+      if (flags & spv::ImageOperandsBiasMask)
         m_code.putWord(op.sLodBias);
       
-      if (op.flags & spv::ImageOperandsLodMask)
+      if (flags & spv::ImageOperandsLodMask)
         m_code.putWord(op.sLod);
 
-      if (op.flags & spv::ImageOperandsGradMask) {
+      if (flags & spv::ImageOperandsGradMask) {
         m_code.putWord(op.sGradX);
         m_code.putWord(op.sGradY);
       }
 
-      if (op.flags & spv::ImageOperandsConstOffsetMask)
+      if (flags & spv::ImageOperandsConstOffsetMask)
         m_code.putWord(op.sConstOffset);
 
-      if (op.flags & spv::ImageOperandsOffsetMask)
+      if (flags & spv::ImageOperandsOffsetMask)
         m_code.putWord(op.gOffset);
       
-      if (op.flags & spv::ImageOperandsConstOffsetsMask)
+      if (flags & spv::ImageOperandsConstOffsetsMask)
         m_code.putWord(op.gConstOffsets);
       
-      if (op.flags & spv::ImageOperandsSampleMask)
+      if (flags & spv::ImageOperandsSampleMask)
         m_code.putWord(op.sSampleId);
       
-      if (op.flags & spv::ImageOperandsMinLodMask)
+      if (flags & spv::ImageOperandsMinLodMask)
         m_code.putWord(op.sMinLod);
-
-      if (op.flags & spv::ImageOperandsMakeTexelAvailableMask)
-        m_code.putWord(op.makeAvailable);
-
-      if (op.flags & spv::ImageOperandsMakeTexelVisibleMask)
-        m_code.putWord(op.makeVisible);
     }
   }
   

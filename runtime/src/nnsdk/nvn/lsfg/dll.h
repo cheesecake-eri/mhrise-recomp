@@ -28,6 +28,11 @@ constexpr uint32_t kDelta[10] = {280, 286, 287, 288, 289, 281, 294, 295, 296, 29
 constexpr uint32_t kOffsetFp16 = 49, kOffsetFp32 = 98;
 }  // namespace shader
 
+// LSFG 4.0 (Lossless Scaling 4.0 and later, its default Steam branch): ids 401..432, only as Direct3D bytecode
+namespace shader40 {
+constexpr uint32_t kFirst = 401, kLast = 432;
+}  // namespace shader40
+
 // DirectXOnly: Lossless Scaling's usual Lossless.dll, with its shaders only as Direct3D bytecode (DXBC, ids 101..302).
 // The Vulkan ones (SPIR-V, the same ids + 49 for FP16 and + 98 for FP32) come in the DLL of its "lsfg-vk" beta branch.
 // Translated: only DXBC, translated here (lsfg/dxbc.h): the FP32 set, from Direct3D bytecode.
@@ -46,6 +51,10 @@ using Modules = std::map<uint32_t, std::vector<uint32_t>>;
 // translate_failed: why the DXBC couldn't be translated, when that's the result
 DllStatus load_shaders(const std::string& path, Modules& fp16, Modules& fp32, size_t* dll_bytes,
                        std::string* translate_failed = nullptr);
+
+// The DLL's LSFG 4.0 shaders (shader40), translated from Direct3D (FP32) with their bindings renumbered as above:
+// Translated, or MissingShaders (no LSFG 4.0 in this DLL) / DirectXOnly (not translated) with the reason in why.
+DllStatus load_shaders_40(const std::string& path, Modules& out, size_t* dll_bytes, std::string* why);
 
 // Comprueba que el módulo vale en nuestro dispositivo (SPIR-V <= 1.3, modelo de memoria GLSL450, solo
 // capacidades que tenemos; Float16 solo si `float16`) y saca su punto de entrada y los tipos de sus bindings
