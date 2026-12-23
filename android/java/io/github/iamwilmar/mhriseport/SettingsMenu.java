@@ -243,10 +243,10 @@ final class SettingsMenu {
         header(tr("Resolution", "分辨率"));
         note(tr("The game's 3D resolution. On the handheld console it's 960x540 inside a 720p picture, which is then scaled "
                         + "to the screen. Higher: sharper, and more work for the GPU.", "掌机模式原本以 960×540 绘制 3D 场景，再将 720p 输出缩放至屏幕。提高分辨率会让画面更清晰，也会增加 GPU 负载。"));
-        exclusive(tr("Base resolution", "基础分辨率"),
+        baseResolution(tr("Base resolution", "基础分辨率"),
                 tr("540p is the game's own. Lower: blurrier, much less GPU work, for weak phones. 720p draws the whole scene "
-                        + "at 1280x720, with no scaling inside the game. In docked mode the same steps apply to the "
-                        + "game's docked resolution. Applies at once.", "游戏默认 540p。调低可减少 GPU 负载；720p 以 1280×720 直接绘制场景。底座模式按其基础分辨率同比例调整。立即生效。"),
+                        + "at 1280x720, with no scaling inside the game. Custom: type any height from 240 to 720. In docked "
+                        + "mode the same steps apply to the game's docked resolution. Applies at once.", "游戏默认 540p。调低可减少 GPU 负载；720p 以 1280×720 直接绘制场景。自定义：输入 240 至 720 之间的任意高度。底座模式按其基础分辨率同比例调整。立即生效。"),
                 new String[] {"540p (960x540)", "240p (427x240)", "360p (640x360)", "432p (768x432)", "480p (854x480)", "576p (1024x576)",
                         "648p (1152x648)", "720p (1280x720)"},
                 new String[] {null, "resolution_240", "resolution_360", "resolution_432", "resolution_480", "resolution_576",
@@ -2758,6 +2758,67 @@ final class SettingsMenu {
             return 0;
         }, v -> {
             for (int i = 1; i < files.length; i++) put(files[i], i == v);
+        });
+    }
+
+    // ---- base resolution ------------------------------------------------------------------------------------------------
+
+    // The heights Custom takes (runtime: nvn/window.cpp, base_resolution)
+    private static final int MIN_LINES = 240, MAX_LINES = 720;
+
+    // The custom height in use, or 0 with a preset
+    private int customLines() {
+        return has("resolution_custom") ? iniInt("resolution_custom", MIN_LINES, MAX_LINES, 0) : 0;
+    }
+
+    // exclusive() with one more option, a height the player types (resolution_custom = lines). While it's the one in use
+    // a row under it changes the number: picking the current option of a drop-down again does nothing.
+    private void baseResolution(String title, String help, String[] presets, String[] files) {
+        final int lines = customLines(), custom = presets.length;
+        final String size = Math.round(lines * 16 / 9f) + "x" + lines;
+        String[] options = Arrays.copyOf(presets, custom + 1);
+        options[custom] = lines > 0 ? tr("Custom: ", "自定义：") + size : tr("Custom…", "自定义…");
+        choice(title, help, options, () -> {
+            if (customLines() > 0) return custom;
+            for (int i = files.length - 1; i > 0; i--)
+                if (has(files[i])) return i;
+            return 0;
+        }, v -> {
+            if (v == custom) {
+                askResolution(files, "540", "");
+                return;
+            }
+            put("resolution_custom", false);
+            for (int i = 1; i < files.length; i++) put(files[i], i == v);
+            if (lines > 0) build();  // (the row below goes)
+        });
+        if (lines > 0)
+            row(tr("Custom resolution", "自定义分辨率"), size,
+                    tr("Tap to type another height, from 240 to 720. The width follows the game's shape.", "点按可输入其他高度（240 至 720），宽度按游戏画面比例自动计算。"),
+                    v -> askResolution(files, Integer.toString(lines), ""), false);
+    }
+
+    // Asks for the height, again with the reason if it isn't one it can use. Cancel leaves the setting as it was.
+    private void askResolution(String[] files, String initial, String error) {
+        new TextPrompt(activity, chinese).show(tr("Custom resolution: height", "自定义分辨率：高度"), "240-720", initial, error, 0, 4,
+                false, false, text -> {
+            if (text == null) return;
+            String t = text.trim();
+            if (t.endsWith("p") || t.endsWith("P")) t = t.substring(0, t.length() - 1);
+            int lines = 0;
+            try {
+                lines = Integer.parseInt(t);
+            } catch (NumberFormatException ignored) {
+                // (0: asked again)
+            }
+            if (lines < MIN_LINES || lines > MAX_LINES) {
+                askResolution(files, text, tr("Type a whole number from 240 to 720.", "请输入 240 至 720 之间的整数。"));
+                return;
+            }
+            ini.set("resolution_custom", Integer.toString(lines));
+            for (int i = 1; i < files.length; i++) put(files[i], false);
+            changed();
+            build();
         });
     }
 

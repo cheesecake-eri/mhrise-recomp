@@ -426,9 +426,9 @@ GameClock* game_clock() {
 // escribe en RenderOutput y aquí no baja de 960x540; esto multiplica encima. Cambiarlo cuesta un frame sin la historia del
 // TAA: por pasos (anchos múltiplos de 64: 960, 896, 832, 768, 704) y con esperas. En combate la GPU del frame del juego
 // pasaba de 33 ms (al 90-99 % y a su reloj máximo): 25 y 21 fps.
-// Baja un paso cuando la media de los últimos 8 frames pasa del 91 % del presupuesto (33,3 ms a 30 fps) o dos de ellos
-// pasan del 100 %, como pronto 0,5 s después del cambio anterior y solo si el ejecutor cabe (si el frame lo limita la CPU,
-// bajar la resolución no lo arregla). Sube tras 3 s sin cambios si el peor de esos 90 frames, escalado por los píxeles
+// Baja un paso cuando la media de los últimos 30 frames pasa del 93 % del presupuesto (33,3 ms a 30 fps) o la de los
+// últimos 8 pasa del 125 %, como pronto 60 frames (2 s) después del cambio anterior y solo si el ejecutor cabe (si el frame
+// lo limita la CPU, bajar la resolución no lo arregla). Sube tras 3 s sin cambios si el peor de esos 90 frames, escalado por los píxeles
 // del paso de arriba, cabe en el 78 % (con 2 s y el 80 % subía y bajaba 7 veces en 10 s al entrar en la misión).
 // <datos>/no_dynamic_resolution (en vivo): quieta en la resolución base.
 // Resolución base (en vivo, el menú de opciones): la escena de portátil es 960x540 dentro de la salida de 1280x720, y la
@@ -454,7 +454,16 @@ struct BaseResolution {
     float rate;
     int lines;
 };
+// resolution_custom = <lines> in mhr.ini (the menu's Custom): any height between the lowest and highest presets. Over 720
+// the scene doesn't fit the game's 1280x720 targets; much under 240 the Wide steps (x0.5) would take the rate below 0.2,
+// which dynamic_resolution takes for a load. Docked: the same rates of the docked scene, like the presets.
+constexpr float kMinLines = 240.0f, kMaxLines = 720.0f;
 BaseResolution base_resolution() {
+    static nvn::LiveNumber custom("resolution_custom");
+    if (const float v = custom.get(); v > 0.0f) {
+        const int lines = static_cast<int>(std::lround(std::clamp(v, kMinLines, kMaxLines)));
+        return {static_cast<float>(lines) / 540.0f + 0.00001f, lines};  // (a little over, as in kRates)
+    }
     if (NVN_FLAG("resolution_720")) return {1.33334f, 720};
     if (NVN_FLAG("resolution_648")) return {1.20001f, 648};
     if (NVN_FLAG("resolution_576")) return {1.06668f, 576};

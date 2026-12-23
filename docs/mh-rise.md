@@ -80,7 +80,7 @@ Renderer fields (Switch values from a log):
 
 | Offset | Property | Switch default | Port setting |
 |---|---|---|---|
-| `0x1a78` | ImageQualityRate | 1.0 (0.1 while loading) | Dynamic resolution (steps 1.0 → 0.733) |
+| `0x1a78` | ImageQualityRate | 1.0 (0.1 while loading) | Base resolution × dynamic resolution (steps 1.0 → 0.733, or → 0.5 with `dynres_wide`) |
 | `0x1a48` | TextureLoadLevelBias | 0 | `texture_bias_1/2` |
 | `0x1a55` | DynamicShadowEnable (setter `main+0x7930a18`) | 1 | `no_dynamic_shadows` |
 | `0x1a59`, `0x1a56` | SwingEnable, SwingOnShadowEnable (foliage sway) | 1, 0 | `no_foliage_sway` |
@@ -110,10 +110,13 @@ holds the address of a global, and the global points at the object; getter `main
 
 ## Resolution and the camera
 
-- The handheld scene is 960x540 inside a 1280x720 output. The port's base resolution raises the rate up to 1280x720
-  (`resolution_576/648/720`). Dynamic resolution lowers `ImageQualityRate` in steps of 64-pixel widths, when the
-  average of the last 8 frames goes over 91 % of the 33.3 ms budget, and only if the CPU side fits (a CPU-bound frame
-  doesn't get faster at a lower resolution).
+- The handheld scene is 960x540 inside a 1280x720 output. The port's base resolution sets the rate, from 427x240 up to
+  1280x720 (the `resolution_*` presets, or any height between with `resolution_custom`). The game scales the scene up to
+  its output itself, so FSR and SGSR only see the finished 1280x720 picture.
+- Dynamic resolution multiplies that rate by its steps (at the 540p base, widths 64 pixels apart). It goes down one when
+  the last 30 frames average over 93 % of the budget (33.3 ms at 30 fps), or the last 8 over 125 %, at least 60 frames
+  after the last change, and only if the CPU side fits (a CPU-bound frame doesn't get faster at a lower resolution). It
+  goes back up when the worst of the last 90 frames, scaled to the next step's pixels, fits in 78 %.
 - The game asks for the display resolution (`GetDefaultDisplayResolution`) but sizes its scene from its own fixed
   960x540 × rate. Reporting a wider screen changes nothing.
 - **The game's window size** is written as literal numbers. At `main+0x6b03980` the game calls `GetOperationMode` and
