@@ -7,6 +7,7 @@
 // into out_ and the copy, as before.
 
 #include "nnsdk/nvn/fsr.h"
+#include "nnsdk/nvn/commands.h"
 
 #include <cmath>
 #include <cstring>
@@ -289,6 +290,7 @@ private:
         if (same && (!need_out || out_.image)) return true;
         VkContext* c = vk();
         if (!same && mid_.image) {
+            vk_submit_drain();
             vkDeviceWaitIdle(c->device);  // (rare. The GPU may still read the old ones)
             destroy(mid_);
             destroy(out_);
@@ -320,6 +322,7 @@ private:
         if (present_ && pass_for_.first == format) return true;
         VkContext* c = vk();
         if (present_) {  // (another format: rare)
+            vk_submit_drain();
             vkDeviceWaitIdle(c->device);
             vkDestroyPipeline(c->device, present_, nullptr);
             if (sgsr_) vkDestroyPipeline(c->device, sgsr_, nullptr);
@@ -495,6 +498,7 @@ private:
             return it->second.framebuffer;
         VkContext* c = vk();
         if (it != targets_.end()) {  // (a size the forget didn't see: shouldn't happen)
+            vk_submit_drain();
             vkDeviceWaitIdle(c->device);
             vkDestroyFramebuffer(c->device, it->second.framebuffer, nullptr);
             vkDestroyImageView(c->device, it->second.view, nullptr);

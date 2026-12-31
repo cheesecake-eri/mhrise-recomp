@@ -496,6 +496,7 @@ bool translate(const uint8_t* code, size_t max_size, const Options& options, Tra
                 if (options.subgroup_stages & kVkStage[k]) profile.supported_subgroup_stages |= 1u << k;
         }
         Shader::RuntimeInfo runtime{};
+        runtime.force_early_z = options.early_depth_test;
         // NVN enlaza las etapas en el momento del draw (un programa por etapa): se asume que la etapa
         // anterior escribe todos los atributos genéricos, o Eden no declararía las entradas.
         // Solo genéricos y posición: con todo marcado, un geometry shader arrastraba como entradas valores

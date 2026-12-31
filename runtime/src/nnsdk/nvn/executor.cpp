@@ -146,7 +146,90 @@ std::recursive_mutex g_mutex;  // el estado del ejecutor (y lo que lee de las te
 std::atomic<uint64_t> g_executor_lock_waits{0}, g_executor_lock_wait_ns{0};
 // La VkQueue no admite accesos concurrentes: cada vkQueueSubmit/vkQueuePresentKHR, y nada más. Aparte de g_mutex
 // para que presentar (y sus esperas al fence y al swapchain) no espere a que acabe una reproducción.
-std::mutex g_queue_mutex;
+QueueMutex g_queue_mutex;
+
+// The submit thread: vkQueueSubmit of the executor's command buffers. A hunt spent 3-5 ms a frame of NvnSubmit in those
+// (3 a frame: the driver, or waiting for the queue while the Presenter thread presents), and up to 20 ms in the slowest
+// frames, while that thread is what limits the frame rate. They're made here in the order they were given, one at a time.
+// - Whoever else uses the queue takes QueueMutex, which waits for the ones given before.
+// - A fence isn't looked at until its submission is on the queue (wait_handed): the driver may be using it until then.
+// - A submission that fails is kept as failed: nobody waits for its fence, which nothing will signal.
+// <data>/no_submit_thread (live): vkQueueSubmit on the thread that records, as before.
+class SubmitThread {
+public:
+    struct Stats {
+        uint64_t n = 0, lock_ns = 0, driver_ns = 0, worst_ns = 0;
+    };
+    void give(VkCommandBuffer cmd, VkFence fence, uint64_t submit) {
+        std::lock_guard lock(m_);
+        if (!started_) {
+            started_ = true;
+            std::thread([this] { loop(); }).detach();
+        }
+        jobs_.push_back({cmd, fence, submit});
+        given_ = submit;
+        work_.notify_one();
+    }
+    // On the calling thread, after everything given
+    void submit_here(VkCommandBuffer cmd, VkFence fence, uint64_t submit) {
+        drain();
+        run({cmd, fence, submit});
+        std::lock_guard lock(m_);
+        given_ = submit;
+        handed_.store(submit, std::memory_order_release);
+        done_.notify_all();
+    }
+    void drain() {
+        std::unique_lock lock(m_);
+        const uint64_t target = given_;
+        done_.wait(lock, [&] { return handed_.load(std::memory_order_relaxed) >= target; });
+    }
+    bool handed(uint64_t submit) const { return handed_.load(std::memory_order_acquire) >= submit; }
+    void wait_handed(uint64_t submit) {
+        if (handed(submit)) return;
+        std::unique_lock lock(m_);
+        done_.wait(lock, [&] { return handed_.load(std::memory_order_relaxed) >= submit; });
+    }
+    bool wait_handed_until(uint64_t submit, std::chrono::steady_clock::time_point deadline) {
+        if (handed(submit)) return true;
+        std::unique_lock lock(m_);
+        // (a wait with no end comes as a deadline centuries away: in steps, no overflow in the clock's conversions)
+        while (handed_.load(std::memory_order_relaxed) < submit) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) return false;
+            done_.wait_until(lock, std::min(deadline, now + std::chrono::seconds(1)));
+        }
+        return true;
+    }
+    bool failed(uint64_t submit) {
+        if (!any_failed_.load(std::memory_order_acquire)) return false;
+        std::lock_guard lock(m_);
+        return std::find(failed_.begin(), failed_.end(), submit) != failed_.end();
+    }
+    Stats take_stats() {
+        std::lock_guard lock(m_);
+        return std::exchange(stats_, Stats{});
+    }
+
+private:
+    struct Job {
+        VkCommandBuffer cmd;
+        VkFence fence;
+        uint64_t submit;
+    };
+    void run(const Job& job);
+    void loop();
+    std::mutex m_;
+    std::condition_variable work_, done_;
+    std::deque<Job> jobs_;
+    std::vector<uint64_t> failed_;  // (the last few)
+    std::atomic<bool> any_failed_{false};
+    uint64_t given_ = 0;
+    std::atomic<uint64_t> handed_{0};  // the last one on the queue (or failed); written with m_
+    bool started_ = false;
+    Stats stats_;
+};
+SubmitThread& g_submits = *new SubmitThread;  // (never destroyed: its thread lives as long as the process)
 
 // NVNshaderStage: VERTEX 0, FRAGMENT 1, GEOMETRY 2, TESS_CONTROL 3, TESS_EVALUATION 4, COMPUTE 5.
 Stage from_nvn_stage(int s) {
@@ -740,6 +823,49 @@ std::atomic<int> g_device_lost{0};
 void note_device_lost() {
     if (g_device_lost.fetch_add(1) == 0)
         NVN_LOG("la GPU se perdió (VK_ERROR_DEVICE_LOST): nada de lo que se dibuje desde aquí se verá; se avisa al jugador\n");
+}
+
+void SubmitThread::run(const Job& job) {
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &job.cmd;
+    const auto t0 = std::chrono::steady_clock::now();
+    g_queue_mutex.lock_now();
+    const auto t1 = std::chrono::steady_clock::now();
+    const VkResult r = vkQueueSubmit(vk()->queue, 1, &si, job.fence);
+    const auto t2 = std::chrono::steady_clock::now();
+    g_queue_mutex.unlock();
+    if (r != VK_SUCCESS) {
+        NVN_LOG("vkQueueSubmit: %s\n", vk_result_name(r));
+        if (r == VK_ERROR_DEVICE_LOST) note_device_lost();
+    }
+    const auto ns = [](auto d) { return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(d).count()); };
+    std::lock_guard lock(m_);
+    if (r != VK_SUCCESS) {
+        if (failed_.size() >= 64) failed_.erase(failed_.begin());
+        failed_.push_back(job.submit);
+        any_failed_.store(true, std::memory_order_release);
+    }
+    stats_.n++;
+    stats_.lock_ns += ns(t1 - t0);
+    stats_.driver_ns += ns(t2 - t1);
+    stats_.worst_ns = std::max(stats_.worst_ns, ns(t2 - t0));
+}
+
+void SubmitThread::loop() {
+    pthread_setname_np(pthread_self(), "VkSubmit");
+    pin_critical_thread();  // (the big cores, with the submit thread: os.cpp)
+    std::unique_lock lock(m_);
+    for (;;) {
+        work_.wait(lock, [&] { return !jobs_.empty(); });
+        const Job job = jobs_.front();
+        jobs_.pop_front();
+        lock.unlock();
+        run(job);
+        lock.lock();
+        handed_.store(job.submit, std::memory_order_release);
+        done_.notify_all();
+    }
 }
 
 // more (Settings → Performance → Watch memory for writes; on by default, <data>/no_watch_more turns it off): compressed and mipmapped
@@ -1838,6 +1964,21 @@ private:
     // Barrera de NVN aplazada al final del pase abierto (nvn_barrier), y si en el pase ya se escribió storage
     // desde la última barrera (entonces no se aplaza).
     bool pending_barrier_ = false, storage_since_barrier_ = false;
+    // The game's GPU occlusion test: 15-40 draws of boxes on a 128x64 depth target, each with its own barrier behind, so
+    // each got a pass of its own: ~0.2 ms of GPU each on an Adreno 810, 5-6 ms a frame of nearly no pixels. Their pixel
+    // shaders (kVisibilityShaders) only store a constant in the box's entry of a buffer they never read: in any order the
+    // buffer ends the same. While all the open pass has is such draws, a barrier waits for the end of the pass
+    // (nvn_barrier), and the next one stays in it if nothing it reads is written in the pass, nor the other way round
+    // (joins_visibility_pass). Any other draw cuts the pass first, as before. <data>/no_merge_occlusion (live): off.
+    bool merge_visibility_ = true;
+    uint32_t pass_draws_ = 0;                 // draws (and clears inside it) of the open pass
+    bool visibility_pass_ = false;            // the open pass has only those draws (and at least one)
+    uint64_t visibility_print_ = 0;           // their shader: one of the list per pass
+    bool visibility_barrier_ = false;         // pending_barrier_ is behind one of them
+    std::vector<BufferRange> visibility_reads_, visibility_writes_;  // of the open pass, each range once
+    uint64_t prof_visibility_merged_ = 0;
+    bool visibility_ranges(const cmd::Draw& d, std::vector<BufferRange>& reads, std::vector<BufferRange>& writes) const;
+    bool joins_visibility_pass(const std::vector<BufferRange>& reads, const std::vector<BufferRange>& writes) const;
     // Barreras completas sin repetir. Una barrera completa (full_barrier: de todo a todo, escrituras a lecturas y
     // escrituras) justo detrás de otra, sin nada grabado en medio, no ordena nada más. gpu_work_: se grabó algo desde la
     // última (lo pone note_gpu_work() delante de cada comando de Vulkan que lee o escribe memoria fuera de un pase: copias,
@@ -2111,6 +2252,19 @@ private:
         std::vector<uint32_t> offsets;
         std::vector<uint64_t> contents;
     } buffer_memo_;
+    // In a hunt the memo held for 2 of ~1000 draws a frame, while every draw paid for checking it and keeping its own
+    // buffers. Tried over kMemoTrial draws; under one hit in 8, left alone for the next kMemoRest, then tried again.
+    // <data>/no_draw_shortcuts (live): tried on every draw, as before.
+    static constexpr uint32_t kMemoTrial = 512, kMemoRest = 16384;
+    uint32_t memo_tries_ = 0, memo_hits_ = 0, memo_rest_ = 0;
+    bool memo_resting() {
+        if (!draw_shortcuts_) return false;
+        if (memo_rest_) return memo_rest_--, true;
+        if (memo_tries_++ < kMemoTrial) return false;
+        memo_rest_ = memo_hits_ * 8 < kMemoTrial ? kMemoRest : 0;
+        memo_tries_ = memo_hits_ = 0;
+        return memo_rest_ != 0;
+    }
     uint64_t bindings_gen_ = 1;       // bumped by every bind of a buffer, texture or sampler (BufferMemo)
     uint64_t overlay_layout_gen_ = 0;  // an overlay made, moved or dropped (BufferMemo)
     // Sets 0 de gráficos ya escritos en este envío de Vulkan, por contenido: un draw con el mismo layout y lo mismo enlazado
@@ -2499,9 +2653,23 @@ private:
         for (auto it = first_overlay_touching(address); it != overlays_.end() && it->first < address + size;)
             it = erase_overlay(it);
     }
+    static constexpr uint64_t kFilterRangeMax = 512 << 10;  // (8 blocks: up to here the filter is cheaper than the map)
+    bool draw_shortcuts_ = true;                            // interruptor no_draw_shortcuts (read_flags)
+    // Whether an overlay touches [address, address + size): overlays never overlap each other, so only the last one
+    // starting before the end can (any earlier one that did would reach past that one's start).
+    bool overlay_in_map(uint64_t address, uint64_t size) const {
+        auto it = overlays_.lower_bound(address + size);
+        if (it == overlays_.begin()) return false;
+        --it;
+        return it->first >= address || it->first + it->second.size > address;
+    }
     // ¿Puede haber un overlay en [address, address + size)? false: seguro que no (el filtro, sin mirar el mapa).
     bool overlay_maybe_in(uint64_t address, uint64_t size) const {
         if (overlays_.empty()) return false;
+        // A long range (a multi-draw's whole vertex stream: up to 24 MB, ~400 blocks) asks the map itself: a few steps,
+        // where walking its blocks read the filter all over, and with hundreds of blocks one nearly always collided, so
+        // the answer was "maybe" for nothing. The map's answer is exact. (<data>/no_draw_shortcuts: by the filter)
+        if (draw_shortcuts_ && size > kFilterRangeMax) return overlay_in_map(address, size);
         for (uint64_t g = address >> 16, end = (address + std::max<uint64_t>(size, 1) - 1) >> 16; g <= end; g++)
             if (overlay_filter_[overlay_slot(g)]) return true;
         return false;
@@ -2812,7 +2980,7 @@ private:
     };
     FineProf fine_;
     // Tramos de "pipeline" (overlays y espejos, set 1, render pass, layout y pipeline) y de "vértices" (índices, streams), ns.
-    uint64_t prof_split_ns_[6] = {};
+    uint64_t prof_split_ns_[9] = {};  // (6, 7: before the first section, the arguments and indices, and the streams of step 0; 8: maybe_split)
     void prof_split(int k, std::chrono::steady_clock::time_point& t) {
         if (!prof_timing_) return;
         auto now = std::chrono::steady_clock::now();
@@ -3038,7 +3206,10 @@ bool Executor::init() {
 void Executor::wait_slot(InFlight& f) {
     if (!f.pending) return;
     auto t0 = std::chrono::steady_clock::now();
-    if (vkWaitForFences(vk()->device, 1, &f.fence, VK_TRUE, UINT64_MAX) == VK_ERROR_DEVICE_LOST) {
+    g_submits.wait_handed(f.submit);
+    if (g_submits.failed(f.submit)) {
+        crumb_report();  // (nothing will signal its fence)
+    } else if (vkWaitForFences(vk()->device, 1, &f.fence, VK_TRUE, UINT64_MAX) == VK_ERROR_DEVICE_LOST) {
         note_device_lost();
         crumb_report();
     }
@@ -3078,7 +3249,8 @@ void Executor::begin() {
     for (int k = 1; k < kInFlight; k++) {
         InFlight& o = inflight_[(cur_ + k) % kInFlight];
         if (o.pending && !running) {
-            if (vkGetFenceStatus(vk()->device, o.fence) == VK_SUCCESS)
+            if (g_submits.handed(o.submit) &&
+                (g_submits.failed(o.submit) || vkGetFenceStatus(vk()->device, o.fence) == VK_SUCCESS))
                 wait_slot(o);  // no bloquea: ya acabó
             else
                 running = true;  // los posteriores tampoco
@@ -3158,9 +3330,6 @@ void Executor::finish(bool wait) {
     readback_pending_ = NVN_FLAG("use_return") || any_cpu_reads_;  // las copias de lectura de este envío, al principio del siguiente
     vkEndCommandBuffer(cmd_);
     InFlight& f = inflight_[cur_];
-    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    si.commandBufferCount = 1;
-    si.pCommandBuffers = &cmd_;
     VkContext* c = vk();
     {
         // Reiniciar un fence sí necesita que nadie lo use a la vez (esperarlo, no). Ya está señalado (begin()
@@ -3169,27 +3338,22 @@ void Executor::finish(bool wait) {
         fence_cv_.wait(lock, [&] { return f.waiters == 0; });
         vkResetFences(c->device, 1, &f.fence);
     }
-    VkResult r;
+    // Its number is known from here on (submitted_), whoever wants its fence waits until it's on the queue (SubmitThread),
+    // and one that fails counts as finished
+    {
+        std::lock_guard lock(fence_mutex_);
+        f.submit = submitted_.load(std::memory_order_relaxed) + 1;
+        f.pending = true;
+    }
     {
         LoadTimer timer(*this, kLdSubmit);
-        std::lock_guard qlock(vk_queue_mutex());
-        r = vkQueueSubmit(c->queue, 1, &si, f.fence);
+        if (NVN_FLAG("no_submit_thread")) g_submits.submit_here(cmd_, f.fence, f.submit);
+        else g_submits.give(cmd_, f.fence, f.submit);
     }
+    submitted_.store(f.submit, std::memory_order_release);
     recording_ = false;
-    if (r != VK_SUCCESS) {
-        NVN_LOG("vkQueueSubmit: %s\n", vk_result_name(r));
-        if (r == VK_ERROR_DEVICE_LOST) note_device_lost();
-        crumb_report();
-    } else {
-        {
-            std::lock_guard lock(fence_mutex_);
-            f.submit = submitted_.load(std::memory_order_relaxed) + 1;
-            f.pending = true;
-        }
-        submitted_.store(f.submit, std::memory_order_release);
-        prof_submits_++;
-        if (wait) wait_slot(f);
-    }
+    prof_submits_++;
+    if (wait) wait_slot(f);
     cur_ = (cur_ + 1) % kInFlight;
     if (NVN_FLAG("verbose_log")) watch_kgsl();  // DEPURACIÓN: lee /sys de la GPU cada medio segundo
     // Sin sitio para overlays nuevos (grow() falló) también se vacía: overlay_used_ ya no subiría y los overlays
@@ -3835,7 +3999,8 @@ bool Executor::wait_submit_fence(uint64_t submit, uint64_t timeout_ns) {
                 for (InFlight& f : inflight_)
                     if (f.pending && f.submit == submit) slot = &f;
                 if (!slot) return true;  // ya no está en vuelo: terminó
-                if (vkGetFenceStatus(vk()->device, slot->fence) == VK_SUCCESS) {
+                if (g_submits.handed(submit) &&
+                    (g_submits.failed(submit) || vkGetFenceStatus(vk()->device, slot->fence) == VK_SUCCESS)) {
                     note_completed(submit);
                     return true;
                 }
@@ -3855,9 +4020,12 @@ bool Executor::wait_submit_fence(uint64_t submit, uint64_t timeout_ns) {
         slot->waiters++;
         fence = slot->fence;
     }
+    const bool handed = g_submits.wait_handed_until(submit, deadline);
     const auto now = std::chrono::steady_clock::now();
     const uint64_t left = now >= deadline ? 0 : std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now).count();
-    const VkResult r = left ? vkWaitForFences(vk()->device, 1, &fence, VK_TRUE, left) : vkGetFenceStatus(vk()->device, fence);
+    const VkResult r = !handed                    ? VK_TIMEOUT
+                       : g_submits.failed(submit) ? VK_SUCCESS
+                       : left ? vkWaitForFences(vk()->device, 1, &fence, VK_TRUE, left) : vkGetFenceStatus(vk()->device, fence);
     {
         std::lock_guard lock(fence_mutex_);
         if (r == VK_SUCCESS) note_completed(submit);
@@ -4011,6 +4179,7 @@ void Executor::read_flags() {
     opt_.ubwc = !NVN_FLAG("no_ubwc");  // solo para las imágenes que se creen a partir de ahora
     pass_end_is_barrier_ = NVN_FLAG("tight_barriers_pass");
     merge_passes_ = NVN_FLAG("merged_passes");
+    merge_visibility_ = !NVN_FLAG("no_merge_occlusion");
     async_pipelines_ = !NVN_FLAG("no_async_pipelines") && !serial_pipelines_;
     low_table_ = !NVN_FLAG("no_low_table");
     separate_tables_ = !NVN_FLAG("no_split_tables");
@@ -4029,6 +4198,7 @@ void Executor::read_flags() {
     recycle_overlays_ = !NVN_FLAG("no_overlay_gaps");
     patch_overlays_ = !NVN_FLAG("no_patch_overlays");
     keep_gpu_overlays_ = !NVN_FLAG("no_keep_overlays");
+    draw_shortcuts_ = !NVN_FLAG("no_draw_shortcuts");
     merge_reads_ = !NVN_FLAG("no_merge_reads");
     split_overlays_ = !NVN_FLAG("no_split_overlays");
     gather_vertex_streams_ = !NVN_FLAG("no_gather_vertex_streams");
@@ -6320,6 +6490,8 @@ bool Executor::ensure_render_pass(bool full_area) {
     for (uint32_t i = 0; i < n; i++)  // empezar borrando ya es escribir (en el tile, no en la memoria)
         if (load_clear && clear_aspects[i]) rp_written_ |= 1u << i;
     storage_since_barrier_ = false;  // lo de antes del pase ya va ordenado por su dependencia externa
+    visibility_pass_ = visibility_barrier_ = false;
+    pass_draws_ = 0;
     if (frame_ == trace_frame_) {  // DEPURACIÓN: cargas (L/C) y guardados (s/n) de cada adjunto
         std::string a;
         for (uint32_t i = 0; i < n; i++) {
@@ -6351,6 +6523,7 @@ void Executor::end_render_pass() {
     last_end_samples_ = rp_samples_;
     vkCmdEndRenderPass(cmd_);
     in_render_pass_ = false;
+    visibility_pass_ = visibility_barrier_ = false;
     work_after_pass_ = false;  // lo grabado hasta aquí, ordenado con lo que venga por la dependencia externa del pase
     if (crumbs_passes_) crumb_end();
     if (pending_barrier_) {  // la barrera de NVN aplazada (nvn_barrier)
@@ -6401,6 +6574,57 @@ void Executor::barrier(bool fragments_only) {
     full_barrier(fragments_only);
 }
 
+// The pixel shaders of the game's occlusion test (MH Rise 16.0.1). Read in their SPIR-V: one store of a constant (1 and
+// 0xFFFF) at the entry the vertex shader gives, no load, no atomic, no image, no output.
+constexpr uint64_t kVisibilityShaders[] = {0xa1d3e9418dabf897ull, 0x299502e61b558d69ull};
+
+// Is this draw one of the occlusion test's? With all the memory it reads and writes. false too if any of it isn't known.
+bool Executor::visibility_ranges(const cmd::Draw& d, std::vector<BufferRange>& reads, std::vector<BufferRange>& writes) const {
+    reads.clear(), writes.clear();
+    const ProgramStage* fs = st_.stages[static_cast<int>(Stage::Fragment)];
+    if (!fs || std::find(std::begin(kVisibilityShaders), std::end(kVisibilityShaders), fs->print) == std::end(kVisibilityShaders))
+        return false;
+    if (d.indirect || d.draw_count) return false;
+    for (int s = 0; s < kStages; s++) {
+        const ProgramStage* stage = st_.stages[s];
+        if (!stage) continue;
+        const uint32_t base = kGraphicsStorageBase + kGraphicsStorageStride * s;
+        for (const Resource& r : stage->shader.resources) {
+            BufferRange range{};
+            if (r.kind == Resource::StorageBuffer) {
+                if (r.cbuf_index != 0 || r.cbuf_offset < base || r.cbuf_offset >= base + 16 * kMaxStorage) return false;
+                range = st_.bindings[s].storage[(r.cbuf_offset - base) / 16];
+                if (r.is_written && stage != fs) return false;
+            } else if (r.kind == Resource::UniformBuffer) {
+                if (r.cbuf_index < kUniformBankBase || r.cbuf_index - kUniformBankBase >= kMaxUniforms) continue;  // the port's
+                range = st_.bindings[s].uniforms[r.cbuf_index - kUniformBankBase];
+            } else {
+                return false;
+            }
+            if (range.address && range.size) (r.is_written ? writes : reads).push_back(range);
+        }
+    }
+    const ProgramStage* vs = st_.stages[static_cast<int>(Stage::Vertex)];
+    for (uint32_t k = 0; vs && k < 16 && k < st_.attribs.size(); k++)
+        if ((vs->shader.input_generics & (1ull << k)) && st_.attribs[k].stream < kMaxVertexBuffers)
+            if (const BufferRange& range = st_.vertex_buffers[st_.attribs[k].stream]; range.address && range.size)
+                reads.push_back(range);
+    if (d.index_type >= 0 && d.index_address)
+        reads.push_back({d.index_address, (static_cast<uint64_t>(std::max(d.first, 0)) + std::max(d.count, 0)) << std::min(d.index_type, 2)});
+    return !writes.empty();
+}
+
+// Can it go in the open pass, with no barrier between it and the ones already there?
+bool Executor::joins_visibility_pass(const std::vector<BufferRange>& reads, const std::vector<BufferRange>& writes) const {
+    auto apart = [](const std::vector<BufferRange>& a, const std::vector<BufferRange>& b) {
+        for (const BufferRange& x : a)
+            for (const BufferRange& y : b)
+                if (x.address < y.address + y.size && y.address < x.address + x.size) return false;
+        return true;
+    };
+    return apart(reads, visibility_writes_) && apart(writes, visibility_reads_) && apart(reads, writes);
+}
+
 // Barrera de NVN. Todo lo de antes del pase abierto ya va ordenado con él por su dependencia externa: dentro del pase
 // solo importan sus propios draws. Si en el pase ya se escribieron storage buffers o imágenes desde la última barrera,
 // lo que venga puede leerlos: se corta como siempre. Si no, se aplaza al final del pase (end_render_pass); draw() lo
@@ -6415,7 +6639,10 @@ void Executor::nvn_barrier(int bits) {
         }
     }
     const bool fragments_only = skip_unordered_barriers_ && !(bits & 0x9);
-    const bool lazy = opt_.barrera_perezosa && in_render_pass_ && !st_.rt_dirty && !storage_since_barrier_;
+    const bool in_pass = opt_.barrera_perezosa && in_render_pass_ && !st_.rt_dirty;
+    const bool visibility = in_pass && storage_since_barrier_ && merge_visibility_ && visibility_pass_;
+    if (visibility) visibility_barrier_ = true;  // (draw() cuts the pass at the first draw that isn't one of those)
+    const bool lazy = in_pass && (!storage_since_barrier_ || visibility);
     if (frame_ == trace_frame_) NVN_LOG("F barrera 0x%x%s\n", bits, lazy ? " aplazada" : "");
     if (!lazy) {
         // Perfil de cortes: por qué no se aplazó (si hay pase abierto). rt_dirty: el juego ya cambió de targets.
@@ -8891,7 +9118,9 @@ void Executor::draw_unmoved(const cmd::Draw& in) {
         g_drop_stats.draws_skipped.fetch_add(1, std::memory_order_relaxed);
         return;
     }
+    auto prof_p = prof_now();
     maybe_split();
+    prof_split(8, prof_p);
     if (shadow_pass() && NVN_FLAG("no_shadows")) {
         if (!shadow_skip_logged_) {
             shadow_skip_logged_ = true;
@@ -9281,6 +9510,7 @@ void Executor::draw_unmoved(const cmd::Draw& in) {
     }
     // The largest attribute offset of each stream: all its attributes share one cache entry (with one per
     // attribute, a stream with 5 attributes was copied 5 times).
+    prof_split(6, prof_p);
     uint32_t stream_offset[kMaxVertexBuffers] = {};
     for (uint32_t k = 0; k < 16 && k < st_.attribs.size(); k++)
         if ((vs->shader.input_generics & (1ull << k)) && st_.attribs[k].stream < kMaxVertexBuffers)
@@ -9406,6 +9636,7 @@ void Executor::draw_unmoved(const cmd::Draw& in) {
             }
         }
     }
+    prof_split(7, prof_p);
     auto prof_t = prof_now();  // perfil por secciones (solo en los frames medidos)
     // 1. Texturas: crear y subir lo que falte (las subidas van fuera del render pass).
     struct Bound {
@@ -9543,7 +9774,15 @@ void Executor::draw_unmoved(const cmd::Draw& in) {
     }
     prof_split(1, prof_s);
     // 2. Render pass, pipeline. Con una barrera aplazada, el pase se corta aquí si este draw la necesita.
-    if (in_render_pass_ && ((pending_barrier_ && writes_storage) || samples_target || writes_target)) {
+    static std::vector<BufferRange> vis_reads, vis_writes;  // (draw() doesn't nest)
+    const bool visibility = writes_storage && merge_visibility_ && visibility_ranges(d, vis_reads, vis_writes);
+    // The pass so far is only the occlusion test's draws, and this is another that needs no order with them (the first of
+    // the two shaders and the second write different buffers; the same entry twice by both would need it)
+    const bool joins = visibility && in_render_pass_ && visibility_pass_ && !st_.rt_dirty &&
+                       visibility_print_ == st_.stages[static_cast<int>(Stage::Fragment)]->print &&
+                       joins_visibility_pass(vis_reads, vis_writes);
+    if (joins && visibility_barrier_) prof_visibility_merged_++;
+    if (in_render_pass_ && ((pending_barrier_ && (writes_storage || visibility_barrier_) && !joins) || samples_target || writes_target)) {
         split_why_ = writes_target    ? "escribe como imagen un adjunto del pase"
                      : samples_target ? "muestrea un adjunto escrito en el pase"
                                       : "storage tras una barrera aplazada";
@@ -9558,6 +9797,20 @@ void Executor::draw_unmoved(const cmd::Draw& in) {
         return;
     }
     if (writes_storage) storage_since_barrier_ = true;
+    if (visibility && (pass_draws_ == 0 || joins)) {
+        if (!visibility_pass_) visibility_reads_.clear(), visibility_writes_.clear();
+        visibility_pass_ = true;
+        visibility_print_ = st_.stages[static_cast<int>(Stage::Fragment)]->print;
+        auto add = [](std::vector<BufferRange>& to, const std::vector<BufferRange>& from) {
+            for (const BufferRange& x : from)
+                if (std::none_of(to.begin(), to.end(), [&](const BufferRange& y) { return y.address == x.address && y.size == x.size; }))
+                    to.push_back(x);
+        };
+        add(visibility_reads_, vis_reads), add(visibility_writes_, vis_writes);
+    } else {
+        visibility_pass_ = false;
+    }
+    pass_draws_++;
     note_pass_writes();
     if (log_state_ && st_.rt.depth) {  // perfil de la escena (prof_depth_rts_): draws y anchos de viewport por profundidad
         DepthStat& ds = prof_depth_rts_[(static_cast<uint32_t>(st_.rt.depth->desc.width) << 16) |
@@ -9641,17 +9894,20 @@ void Executor::draw_unmoved(const cmd::Draw& in) {
     uint8_t handles_cbuf[0x700];
     // (see BufferMemo: the last draw's buffers, if nothing they came from has changed)
     static const bool memo_off = NVN_FLAG("no_buffer_memo");
-    const bool memo_ok = !memo_off && frame_ != trace_frame_ && !vigilar_nan_;
+    const bool memo_ok = !memo_off && frame_ != trace_frame_ && !vigilar_nan_ && !memo_resting();
     bool memo_hit = false, memo_unsafe = false;
     int memo_unsafe_why = 12;  // (fine_.memo_why: 10 mirror, 11 written SSBO, 12 other)
     static std::vector<MemoSource> memo_sources;  // (this draw's, kept as the memo if it can be)
     memo_sources.clear();
     // c2 (texture handles read as data) and c0 (the driver's SSBO sizes): built from the bindings, the same way for the
     // memo's check and for the draw
-    auto build_handles = [&](int s) {
-        memset(handles_cbuf, 0, sizeof handles_cbuf);
+    // (c2: only its first `need` bytes, the part the shader reads; the rest of the block is left as it was)
+    auto build_handles = [&](int s, size_t need) {
+        if (!draw_shortcuts_) need = sizeof handles_cbuf;
+        memset(handles_cbuf, 0, need);
         const StageBindings& sbind = st_.bindings[s];
-        for (int k = 0; k < kMaxTextures; k++) {
+        static_assert(kLowTextureHandleBase <= kTextureHandleBase && kLowTextureHandleBase <= kSamplerHandleBase);
+        for (int k = 0; k < kMaxTextures && kLowTextureHandleBase + 8 * k < need; k++) {
             const uint32_t tex = static_cast<uint32_t>(sbind.textures[k]);
             const uint32_t smp = static_cast<uint32_t>(sbind.samplers[k]);
             if (kTextureHandleBase + 8 * k + 4 <= sizeof handles_cbuf) memcpy(handles_cbuf + kTextureHandleBase + 8 * k, &tex, 4);
@@ -9714,7 +9970,7 @@ void Executor::draw_unmoved(const cmd::Draw& in) {
                     const uint8_t* now = nullptr;
                     uint64_t whole = 0;
                     if (r.kind == Resource::UniformBuffer && r.cbuf_index == kTextureHandleBank)
-                        build_handles(s), now = handles_cbuf, whole = sizeof handles_cbuf;
+                        build_handles(s, copy_size(s, r, sizeof handles_cbuf)), now = handles_cbuf, whole = sizeof handles_cbuf;
                     else if (r.kind == Resource::UniformBuffer && r.cbuf_index == 0)
                         build_driver(), now = graphics_driver, whole = sizeof graphics_driver;
                     if (!now) return false;
@@ -9755,6 +10011,7 @@ void Executor::draw_unmoved(const cmd::Draw& in) {
     }
     if (memo_ok && memo_why < 0) {
         memo_hit = true;
+        memo_hits_++;
         buffers.assign(buffer_memo_.buffers.begin(), buffer_memo_.buffers.end());
         writes.assign(buffer_memo_.writes.begin(), buffer_memo_.writes.end());
         dynamic_offsets.assign(buffer_memo_.offsets.begin(), buffer_memo_.offsets.end());
@@ -9804,7 +10061,7 @@ void Executor::draw_unmoved(const cmd::Draw& in) {
                     // c2 leído como datos: algunos shaders comprueban o combinan los handles (textura en
                     // 0x168 + 8·i, sampler separado en 0x568 + 8·i, y los combinan con OR). Con ceros
                     // tomaban el camino "sin textura" y el material salía negro.
-                    build_handles(s);
+                    build_handles(s, copy_size(s, r, sizeof handles_cbuf));
                     src = handles_cbuf;
                     range.size = sizeof handles_cbuf;
                 }
@@ -9858,7 +10115,9 @@ void Executor::draw_unmoved(const cmd::Draw& in) {
                                     : nullptr;
             // (where it came from, for the next draw's memo check)
             MemoSource source;
-            if (src == handles_cbuf || src == graphics_driver) {
+            if (!memo_ok) {
+                // (not kept: nothing to note)
+            } else if (src == handles_cbuf || src == graphics_driver) {
                 source.kind = MemoSource::Built;
                 source.size = size;  // (what's copied: the part the shader reads)
                 source.hash = std::hash<std::string_view>{}(std::string_view(static_cast<const char*>(src), static_cast<size_t>(size)));
@@ -9893,7 +10152,7 @@ void Executor::draw_unmoved(const cmd::Draw& in) {
                 push_buffer(a.buffer, a.offset, size);
                 if (from_game) source.kind = MemoSource::Copied, source.buffer = a.buffer, source.offset = a.offset;
             }
-            memo_sources.push_back(std::move(source));
+            if (memo_ok) memo_sources.push_back(std::move(source));
             VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
             w.dstBinding = r.binding;
             w.descriptorCount = 1;
@@ -11816,10 +12075,7 @@ void Executor::dump_gpu_buffer(const VkDescriptorBufferInfo& b, uint64_t size, c
 
 const std::pair<const uint64_t, Executor::Overlay>* Executor::partial_overlay(uint64_t address, uint64_t size) {
     if (overlays_.empty() || !address || !size) return nullptr;
-    bool any = false;
-    for (uint64_t g = address >> 16, end = (address + size - 1) >> 16; g <= end && !any; g++)
-        any = overlay_filter_[overlay_slot(g)] != 0;
-    if (!any) return nullptr;
+    if (!overlay_maybe_in(address, size)) return nullptr;
     auto it = overlays_.upper_bound(address);
     if (it != overlays_.begin() && std::prev(it)->first + std::prev(it)->second.size > address) --it;
     if (it == overlays_.end() || it->first >= address + size) return nullptr;
@@ -13783,6 +14039,13 @@ void Executor::profile_frame() {
                 "%.2f; vértices = índices %.2f + streams %.2f\n",
                 prof_split_ns_[0] / timed, prof_split_ns_[1] / timed, prof_split_ns_[2] / timed, prof_split_ns_[3] / timed,
                 prof_split_ns_[4] / timed, prof_split_ns_[5] / timed);
+        const SubmitThread::Stats sub = g_submits.take_stats();  // (every frame, not only the timed ones)
+        NVN_LOG("GPU hand-off (ms/frame): %.1f submissions, in the driver %.2f, waiting for the queue %.2f, the longest %.1f ms; "
+                "on %s\n", sub.n / double(period), sub.driver_ns / 1e6 / period, sub.lock_ns / 1e6 / period, sub.worst_ns / 1e6,
+                NVN_FLAG("no_submit_thread") ? "the recording thread" : "a thread of its own");
+        NVN_LOG("draw setup (ms/frame): splitting the submission %.2f, arguments and indices %.2f, vertex streams %.2f; draw "
+                "shortcuts %s\n", prof_split_ns_[8] / timed,
+                prof_split_ns_[6] / timed, prof_split_ns_[7] / timed, draw_shortcuts_ ? "on" : "off");
         NVN_LOG("perfil fino huellas (por frame): texturas %.0f revisadas, %.0f huellas de %.1f MB en %.2f ms; caché de vértices "
                 "%.0f búsquedas, %.0f huellas de %.1f MB en %.2f ms (%.0f vigiladas sin huella); overlays %.0f huellas de %.1f MB "
                 "en %.2f ms (%.0f vigilados sin huella); memory pools %.0f búsquedas (%.0f del memo) recorriendo %.0f\n",
@@ -13828,6 +14091,9 @@ void Executor::profile_frame() {
             prof_barriers_deferred_ / double(period), prof_barrier_splits_ / double(period), prof_rt_kept_ / double(period));
     NVN_LOG("perfil cortes: %.1f por draws que escriben storage tras una barrera, %.1f por muestrear un adjunto del pase\n",
             prof_split_storage_ / double(period), prof_split_sample_ / double(period));
+    NVN_LOG("occlusion test (per frame): %.1f draws kept in the pass of the one before (no_merge_occlusion: %s)\n",
+            prof_visibility_merged_ / double(period), merge_visibility_ ? "off" : "on");
+    prof_visibility_merged_ = 0;
     prof_split_storage_ = prof_split_sample_ = 0;
     {  // los cortes por tamaño del pase y motivo (ver split_why_), de más a menos: mismo framebuffer + cabían juntos
         std::vector<std::pair<uint64_t, const std::string*>> top;
@@ -14352,7 +14618,12 @@ bool blit_to_swapchain(Texture& texture, const VkRect2D& crop, VkImage image, Vk
     return g_executor.blit(texture, crop, image, format, extent, cmd);
 }
 
-std::mutex& vk_queue_mutex() { return g_queue_mutex; }
+QueueMutex& vk_queue_mutex() { return g_queue_mutex; }
+void QueueMutex::lock() {
+    g_submits.drain();
+    m_.lock();
+}
+void vk_submit_drain() { g_submits.drain(); }
 
 }  // namespace nvn
 

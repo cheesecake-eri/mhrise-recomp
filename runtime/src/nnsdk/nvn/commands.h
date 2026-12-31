@@ -334,7 +334,21 @@ bool wait_submit(uint64_t submit, uint64_t timeout_ns);
 void wait_idle();
 // La VkQueue no admite accesos concurrentes: todo vkQueueSubmit/vkQueuePresentKHR pasa por este mutex (solo
 // la llamada: no se espera nada con él). Va después de executor_mutex() si se toman los dos.
-std::mutex& vk_queue_mutex();
+// lock() first waits until every submission already given to the submit thread (executor.cpp, SubmitThread) is on the queue:
+// whoever takes it submits after them, as when the executor submitted by itself. lock_now() doesn't wait: only for what
+// needs no order with them (a present, whose own semaphore orders it).
+class QueueMutex {
+public:
+    void lock();
+    void unlock() { m_.unlock(); }
+    void lock_now() { m_.lock(); }
+
+private:
+    std::mutex m_;
+};
+QueueMutex& vk_queue_mutex();
+// Waits until the submissions given so far are on the queue. For vkDeviceWaitIdle, with executor_mutex() held (so no new ones).
+void vk_submit_drain();
 // Lo que el juego suelta (la imagen de una textura, un sampler) puede seguir en un envío pendiente: se
 // destruye cuando la GPU termina el último envío hecho hasta ahora; con la imagen caen sus vistas y
 // framebuffers. Quien toca un objeto que el ejecutor puede estar leyendo toma executor_mutex() (el mismo

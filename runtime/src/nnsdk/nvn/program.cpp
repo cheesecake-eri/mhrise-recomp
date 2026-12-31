@@ -375,6 +375,7 @@ bool translation_key(const nvn::ProgramStage& stage, size_t bound, const nvnshad
     h.u32(o.broken_unreachable);
     if (o.precise_trig || o.finite_colors) h.u32(0x7716u | (o.precise_trig ? 1u : 0u) << 16 | (o.finite_colors ? 1u : 0u) << 17);
     if (o.broken_pack_half) h.u32(0x48414C34);  // (only where it's on; 4: integer packing, F2F.F16.F32 and the point size)
+    if (o.early_depth_test) h.u32(0x4541525A);  // (only the shaders that ask for it: the rest keep their keys)
     if (o.demote_reorder) h.u32(0x44454D4F);  // (only where it's on: other GPUs keep their keys)
     if (o.warp_barriers) h.u32(0x57415250);  // (only where it's on: other GPUs keep their keys)
     if (o.integer_handles_count) {  // (only shaders with some: the rest keep their keys)
@@ -448,6 +449,12 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
         uint32_t stage = 0;
         memcpy(&stage, control + 0x714, 4);
         options.compute_hint = stage == 5;
+        // The depth test before the shader: in MH Rise only the four of the GPU occlusion test (they mark the box as
+        // visible in a buffer) and one more of 13,356 pixel shaders have it. Without it the test comes after a shader
+        // with storage writes, so every box on the screen was marked, hidden or not. <data>/no_early_depth: as before.
+        uint32_t early = 0;
+        memcpy(&early, control + 0x718, 4);
+        options.early_depth_test = stage == 1 && (early & 0xFF) == 1 && !NVN_FLAG("no_early_depth");
     }
     // c1 (constantes tras el código): Eden lee de ahí las tablas de salto de los BRX (switch del shader). En los shaders
     // gráficos sí: sin ellas los casos no se traducen y el valor del switch queda con basura (la piel mojada de 2B y 9S,
@@ -462,6 +469,8 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
     const bool compute = magic == nvnshader::kNvnComputeCodeMagic;
     const uint64_t print = code_print(out, bound);
     out.print = print;
+    if (options.early_depth_test && !t_prefetch && !t_warm)
+        NVN_LOG("pixel %016llx: depth test before the shader, as it asks (no_early_depth: ignored)\n", static_cast<unsigned long long>(print));
     const std::vector<uint32_t> integers = integer_handles(print);
     options.integer_handles = integers.data();
     options.integer_handles_count = static_cast<uint32_t>(integers.size());

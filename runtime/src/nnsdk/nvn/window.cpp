@@ -1084,7 +1084,8 @@ void show(nvn::Window& w, nvn::Texture* t) {
         pi.pNext = &times;
     }
     {
-        std::lock_guard queue_lock(vk_queue_mutex());
+        vk_queue_mutex().lock_now();  // (after its own submit, above: slot.rendered)
+        std::lock_guard queue_lock(vk_queue_mutex(), std::adopt_lock);
         vkQueuePresentKHR(c->queue, &pi);
     }
     w.presented++;
