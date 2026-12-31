@@ -46,6 +46,7 @@
 #include "nnsdk/nvn/bcn.h"
 #include "nnsdk/nvn/cmd_thread.h"
 #include "nnsdk/nvn/commands.h"
+#include "nnsdk/nvn/index_range.h"
 #include "nnsdk/nvn/print_ahead.h"
 #include "nnsdk/nvn/count_check.h"
 #include "nnsdk/watch.h"
@@ -1083,22 +1084,10 @@ public:
         reset_frame_ = frame;
     }
     // Menor y mayor índice (sin el de reinicio de primitiva); sin ninguno, lo > hi.
-    static void index_range(const uint8_t* p, size_t size, int type, uint32_t* lo, uint32_t* hi) {
-        uint32_t a = ~0u, b = 0;
-        if (type == 0) {
-            for (size_t k = 0; k < size; k++) a = std::min<uint32_t>(a, p[k]), b = std::max<uint32_t>(b, p[k]);
-        } else if (type == 1) {
-            const auto* q = reinterpret_cast<const uint16_t*>(p);
-            for (size_t k = 0; k < size / 2; k++)
-                if (q[k] != 0xFFFF) a = std::min<uint32_t>(a, q[k]), b = std::max<uint32_t>(b, q[k]);
-        } else {
-            const auto* q = reinterpret_cast<const uint32_t*>(p);
-            for (size_t k = 0; k < size / 4; k++)
-                if (q[k] != 0xFFFFFFFF) a = std::min(a, q[k]), b = std::max(b, q[k]);
-        }
-        *lo = a;
-        *hi = b;
+    void index_range(const uint8_t* p, size_t size, int type, uint32_t* lo, uint32_t* hi) const {
+        (fast_scan ? index_range_fast : index_range_plain)(p, size, type, lo, hi);
     }
+    bool fast_scan = true;  // interruptor no_fast_index_scan (read_flags)
 
 private:
     struct KeyHash {
@@ -2625,8 +2614,27 @@ private:
     static size_t overlay_slot(uint64_t granule) { return static_cast<size_t>((granule * 0x9E3779B97F4A7C15ULL) >> 48); }
     void filter_overlay(uint64_t address, uint64_t size, int delta) {
         for (uint64_t g = address >> 16, end = (address + std::max<uint64_t>(size, 1) - 1) >> 16; g <= end; g++)
-            overlay_filter_[overlay_slot(g)] += delta;
+            if (const size_t k = overlay_slot(g); (overlay_filter_[k] += delta) != 0)
+                overlay_bits_[k >> 6] |= uint64_t{1} << (k & 63);
+            else
+                overlay_bits_[k >> 6] &= ~(uint64_t{1} << (k & 63));
+        overlay_front_gen_++;
     }
+    // The filter as one bit per slot (8 KB: it stays in the L1, where the 256 KB of counts didn't), and the overlay that
+    // starts last at or before each of the addresses last looked up: a draw's buffers are looked up several times each,
+    // and in the next draws too, and each time was a walk down the map. Kept while no overlay comes or goes (all of them
+    // go through filter_overlay or clear_overlays; the map's nodes don't move).
+    // <data>/no_overlay_front (live): the counts and the map, as before.
+    uint64_t overlay_bits_[(1 << 16) / 64] = {};
+    struct OverlayFront {
+        uint64_t address = 0, gen = 0, start = 0;
+        Overlay* overlay = nullptr;  // null: none starts at or before it
+    };
+    static constexpr size_t kOverlayFront = 512;
+    OverlayFront overlay_front_[kOverlayFront];
+    uint64_t overlay_front_gen_ = 1;
+    bool overlay_front_on_ = true;                                  // (read_flags)
+    uint64_t prof_front_hits_ = 0, prof_front_misses_ = 0;          // (every frame, not only the timed ones)
     // DEPURACIÓN (watch_nan): por qué se tira el overlay que va a tirar erase_overlay y qué lo pidió (lo pone quien
     // llama). Si la GPU lo había escrito, note_erase lo dice antes de borrar su procedencia: lo suyo se pierde y quien lo
     // lea después ve la memoria del juego (o el overlay nuevo que lo sustituye, hecho con ella). Las tiradas sin log de
@@ -2656,7 +2664,9 @@ private:
             if (overlay_free_.size() >= kMaxFreeSlots) overlay_free_.erase(overlay_free_.begin());  // el más viejo se pierde
             overlay_free_.push_back({o.buffer, o.slot_offset, o.slot_size, o.slot_data, submitted_.load(std::memory_order_relaxed) + 1});
         }
-        return overlays_.erase(it);
+        const auto next = overlays_.erase(it);
+        overlay_front_gen_++;  // (its node is gone)
+        return next;
     }
     void compact_overlays();
     // Los overlays que tocan [address, address + size), fuera (la CPU acaba de escribir ahí: manda la memoria del juego).
@@ -2699,6 +2709,8 @@ private:
         overlays_.clear();
         overlay_free_.clear();  // sus huecos son de la arena que se vacía
         memset(overlay_filter_, 0, sizeof overlay_filter_);
+        memset(overlay_bits_, 0, sizeof overlay_bits_);
+        overlay_front_gen_++;
     }
     Staging overlay_arena_;
     VkDeviceSize overlay_used_ = 0;
@@ -4249,6 +4261,8 @@ void Executor::read_flags() {
     buffer_cache_.watch = NVN_FLAG("watch_vertices") || watch_more_;
     buffer_cache_.front = !NVN_FLAG("no_vertex_front");
     watch_overlays_ = !NVN_FLAG("no_watch_overlays");
+    overlay_front_on_ = !NVN_FLAG("no_overlay_front");
+    buffer_cache_.fast_scan = !NVN_FLAG("no_fast_index_scan");
     memo_pipeline_ = !NVN_FLAG("no_pipeline_memo");
     fast_bindless_ = !NVN_FLAG("no_fast_bindless");
     readback_copies_ = !NVN_FLAG("no_readback_copies");
@@ -9526,7 +9540,7 @@ void Executor::draw_unmoved(const cmd::Draw& in) {
         if (cached_indices)
             lo = cached_indices->min_index, hi = cached_indices->max_index;
         else
-            BufferCache::index_range(indices, index_bytes, d.index_type, &lo, &hi);
+            buffer_cache_.index_range(indices, index_bytes, d.index_type, &lo, &hi);
         if (lo > hi) lo = hi = 0;  // sin índices válidos
         if (direct && d.base_vertex >= 0) {
             first_vertex = lo + static_cast<uint32_t>(d.base_vertex);
@@ -10847,21 +10861,37 @@ bool Executor::overlay_unchanged(uint64_t address, Overlay& o) {
 }
 
 const Executor::Overlay* Executor::find_overlay(uint64_t address, uint64_t size, VkDeviceSize* offset) {
-    if (overlays_.empty() || !address || !overlay_filter_[overlay_slot(address >> 16)]) return nullptr;
-    auto it = overlays_.upper_bound(address);
-    if (it == overlays_.begin()) return nullptr;
-    --it;
-    Overlay& o = it->second;
-    if (address + size > it->first + o.size) return nullptr;
+    if (overlays_.empty() || !address) return nullptr;
+    const size_t slot = overlay_slot(address >> 16);
+    uint64_t start = 0;
+    Overlay* found = nullptr;
+    if (overlay_front_on_) {
+        if (!(overlay_bits_[slot >> 6] >> (slot & 63) & 1)) return nullptr;
+        OverlayFront& f = overlay_front_[(address * 0x9E3779B97F4A7C15ULL) >> 55];
+        if (f.address != address || f.gen != overlay_front_gen_) {
+            f = {address, overlay_front_gen_, 0, nullptr};
+            if (auto it = overlays_.upper_bound(address); it != overlays_.begin()) --it, f.start = it->first, f.overlay = &it->second;
+            prof_front_misses_++;
+        } else {
+            prof_front_hits_++;
+        }
+        start = f.start, found = f.overlay;
+    } else {
+        if (!overlay_filter_[slot]) return nullptr;
+        if (auto it = overlays_.upper_bound(address); it != overlays_.begin()) --it, start = it->first, found = &it->second;
+    }
+    if (!found) return nullptr;
+    Overlay& o = *found;
+    if (address + size > start + o.size) return nullptr;
     if (o.checked != submit_index_) {  // ¿la CPU ha reescrito el rango? entonces manda la memoria del juego
         o.checked = submit_index_;
-        if (!overlay_unchanged(it->first, o)) {
+        if (!overlay_unchanged(start, o)) {
             erase_reason(rewrote_why(o, "la CPU reescribió su rango (su huella cambió), al buscarlo"), address, size);  // DEPURACIÓN
-            erase_overlay(it);
+            erase_overlay(overlays_.find(start));
             return nullptr;
         }
     }
-    *offset = o.offset + (address - it->first);
+    *offset = o.offset + (address - start);
     return &o;
 }
 
@@ -14049,6 +14079,13 @@ void Executor::profile_frame() {
         NVN_LOG("perfil: vigilancia %.1f escrituras que saltaron y %.1f tramos cerrados por frame\n",
                 (f - last_faults) / double(period), (pr - last_protects) / double(period));
         last_faults = f, last_protects = pr;
+        static uint64_t last_looked = 0, last_passed = 0;
+        const uint64_t lk = nnsdk::watch::pages_looked(), ps = nnsdk::watch::pages_passed();
+        NVN_LOG("lookups (per frame): %.0f watched pages gone over, %.0f passed by; overlays found %.0f times from the last "
+                "ones, %.0f in the map\n", (lk - last_looked) / double(period), (ps - last_passed) / double(period),
+                prof_front_hits_ / double(period), prof_front_misses_ / double(period));
+        last_looked = lk, last_passed = ps;
+        prof_front_hits_ = prof_front_misses_ = 0;
     }
     {
         std::vector<std::pair<uint64_t, uint64_t>> top;  // (bytes, clave)
