@@ -13,6 +13,7 @@
 #include <cstring>
 
 #include "nnsdk/watch.h"
+#include "nnsdk/nvn/print_ahead.h"
 #include "nnsdk/nvn/commands.h"
 #include "nnsdk/nvn/nvn.h"
 #include "nnsdk/nvn/objects.h"
@@ -93,6 +94,7 @@ nvn::Boolean nvnMemoryPoolInitialize(void* pool, const MemoryPoolBuilder* b) {
         storage = static_cast<uint8_t*>(p);
         reserved = true;
         nnsdk::watch::add_virtual_range(reinterpret_cast<uintptr_t>(p), size);
+        nvn::print_ahead::MemoryChange().set(reinterpret_cast<uintptr_t>(p), size);
     }
     static int logged = 0;  // DEPURACIÓN: los pools físicos y virtuales (para confirmar sus flags)
     if (((b->flags & (nvn::kPoolFlagPhysical | nvn::kPoolFlagVirtual)) || reserved) && logged++ < 12)
@@ -110,6 +112,8 @@ void nvnMemoryPoolFinalize(void* pool) {
     if (std::unique_ptr<nvn::MemoryPool> p = nvn::g_memory_pools.take(pool); p && p->reserved) {
         // Lo que ya está grabado puede seguir leyendo de sus direcciones (subidas de texturas): primero que acabe.
         nvn::wait_idle();
+        nvn::print_ahead::MemoryChange change;  // (its thread reads none of it from here)
+        change.set(reinterpret_cast<uintptr_t>(p->storage), 0);
         munmap(p->storage, (p->size + page_size() - 1) & ~(page_size() - 1));
     }
 }

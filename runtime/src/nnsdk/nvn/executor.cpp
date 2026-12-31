@@ -46,6 +46,7 @@
 #include "nnsdk/nvn/bcn.h"
 #include "nnsdk/nvn/cmd_thread.h"
 #include "nnsdk/nvn/commands.h"
+#include "nnsdk/nvn/print_ahead.h"
 #include "nnsdk/nvn/count_check.h"
 #include "nnsdk/watch.h"
 #include "nnsdk/nvn/filters.h"
@@ -388,10 +389,8 @@ bool prefetch_hashes() { return !NVN_FLAG("no_print_prefetch"); }
 // Huella de la memoria de una textura: entera si es pequeña; si no, 64 bytes de cada página de 4 KB
 // (los frames de vídeo cambian enteros; las texturas estáticas no cambian).
 // Cuatro cadenas independientes, como range_hash: los mismos bytes, sin esperar cada multiplicación.
-uint64_t content_hash(const Texture& t) {
+uint64_t texture_print(const uint8_t* p, size_t size) {
     constexpr uint64_t kP1 = 0x9E3779B185EBCA87ULL, kP2 = 0xC2B2AE3D27D4EB4FULL;
-    const size_t size = t.layout.total_size();
-    const uint8_t* p = t.storage;
     uint64_t v[4] = {size ^ kP1, size + kP2, size, size - kP1};
     auto round = [](uint64_t acc, uint64_t w) {
         acc += w * kP2;
@@ -432,6 +431,7 @@ uint64_t content_hash(const Texture& t) {
     h *= kP2;
     return h ^ (h >> 29);
 }
+uint64_t content_hash(const Texture& t) { return texture_print(t.storage, t.layout.total_size()); }
 
 // Claves de las cachés (pipelines, vistas, layouts): 8 bytes por paso y mezcla final. Byte a byte, la
 // clave de pipeline (casi 400 bytes) costaba ~0,3 ms por frame en la fábrica.
@@ -883,6 +883,9 @@ bool watch_candidate(const Texture& t, bool changed_before, bool more) {
     return changed_before || std::max(t.desc.levels, 1) == 1;
 }
 
+// Ranges up to this are checked on the spot: as quick as asking print_ahead for them
+constexpr size_t kAheadMin = 1024;
+
 class BufferCache {
 public:
     struct Entry {
@@ -958,6 +961,7 @@ public:
             e.checked = submit;
             return &e;
         }
+        bool look_ahead = e.buffer && size > kAheadMin;  // (not when its watching says it was written, or starts now)
         if (e.buffer && e.watched && watch) {  // vigilada: sin páginas escritas desde la última revisión, sigue igual
             watch_runs_.clear();
             nnsdk::watch::collect(address, size, e.watch_keys, &watch_runs_);
@@ -966,6 +970,7 @@ public:
                 if (prof) prof->watched++;
                 return &e;
             }
+            look_ahead = false;
         } else if (e.buffer && !e.watched && watch && e.stable >= kWatchAfter && size > kWatchMin &&
                    nnsdk::watch::watchable(address, size)) {
             // Se empieza a vigilar ANTES de la huella de abajo: lo que la CPU escriba desde aquí salta, y lo de antes lo ve
@@ -973,6 +978,12 @@ public:
             e.watch_keys.clear();
             nnsdk::watch::collect(address, size, e.watch_keys, nullptr);
             e.watched = true;
+            look_ahead = false;
+        }
+        if (look_ahead && print_ahead::same(range_hash, address, size, e.hash)) {
+            e.checked = submit;
+            if (e.stable < 255) e.stable++;
+            return &e;
         }
         const auto* src = reinterpret_cast<const uint8_t*>(address);
         const auto hash_t0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -3785,6 +3796,7 @@ void Executor::write_stamps(InFlight& f) {
         const uint64_t t = ticks[s.query] & stamp_mask_;
         const uint64_t report[2] = {0, static_cast<uint64_t>(static_cast<double>(t) * stamp_scale_) + s.extra};
         memcpy(reinterpret_cast<void*>(s.address), report, sizeof report);
+        print_ahead::wrote(s.address, sizeof report);
         if (!s.end) {
             frame_start_ticks_ = t;
         } else if (frame_start_ticks_ && t > frame_start_ticks_) {
@@ -3926,6 +3938,7 @@ void Executor::deliver_write_backs(uint64_t up_to) {
             nnsdk::watch::before_kernel_write(game, w.size);
             memcpy(game, w.data, w.size);
             memcpy(ws.base.data(), w.data, w.size);
+            print_ahead::wrote(w.address, w.size);
             if (ws.watched) nnsdk::watch::collect(w.address, w.size, ws.keys, nullptr);
             prof_written_back_ += w.size;
             auto& pd = prof_delivered_[w.address];
@@ -3965,6 +3978,7 @@ void Executor::deliver_write_backs(uint64_t up_to) {
         // lo cambió, esa huella también es suya y registrarla escondía su escritura (un contador puesto otra vez a 0
         // que la GPU nunca veía: crecía sin fin y la GPU se perdía). Así el overlay se tira y la GPU lee la memoria,
         // con lo de la CPU y lo entregado, como cuando la CPU reescribe sin devolución.
+        if (opened) print_ahead::wrote(w.address, w.size);
         if (cpu_rewrote)
             delivered_hash_.erase(w.address);
         else if (opened)
@@ -4122,6 +4136,7 @@ void Executor::run(const std::vector<const CommandList*>& lists) {
     buffer_cache_.prof = prof_timing_ ? &fine_.vtx : nullptr;
     read_flags();
     begin();
+    print_ahead::start(frame_, !NVN_FLAG("no_print_ahead"));
     apply_astc_results();
     if (!NVN_FLAG("no_mirrors_at_start")) preload_mirrors();
     run_lists_ = &lists;  // la mirada adelante de los render passes (scan_pass) recorre lo que queda
@@ -4418,6 +4433,7 @@ void Executor::apply(const Command& c) {
                 const std::vector<uint64_t> partial =
                     keep == overlays_.end() ? overlays_before_cpu_write(v.address, v.size) : std::vector<uint64_t>{};
                 for (uint64_t k = 0; k < v.size / 4; k++) p[k] = v.value;
+                print_ahead::wrote(v.address, v.size);
                 cpu_wrote_mirrors(v.address, v.size);
                 if (keep != overlays_.end()) {
                     patch_overlay(keep, v.address, v.size);
@@ -4440,6 +4456,7 @@ void Executor::apply(const Command& c) {
                 const std::vector<uint64_t> partial =
                     keep == overlays_.end() ? overlays_before_cpu_write(v.address, v.size) : std::vector<uint64_t>{};
                 memcpy(reinterpret_cast<void*>(v.address), v.data, v.size);
+                print_ahead::wrote(v.address, v.size);
                 cpu_wrote_mirrors(v.address, v.size);
                 if (keep != overlays_.end()) {
                     patch_overlay(keep, v.address, v.size);
@@ -4469,7 +4486,7 @@ void Executor::apply(const Command& c) {
                 if (frame_ == trace_frame_ && v.address)
                     NVN_LOG("F ReportValue %u -> %#llx (había %08x)\n", v.value, static_cast<unsigned long long>(v.address),
                             *reinterpret_cast<const uint32_t*>(v.address));
-                if (v.address) *reinterpret_cast<volatile uint32_t*>(v.address) = v.value;
+                if (v.address) *reinterpret_cast<volatile uint32_t*>(v.address) = v.value, print_ahead::wrote(v.address, 4);
             } else if constexpr (std::is_same_v<T, cmd::CopyBuffer>) {
                 if (frame_ == trace_frame_)
                     NVN_LOG("F CopyBuffer %#llx -> %#llx (%llu bytes)\n", (unsigned long long)v.src, (unsigned long long)v.dst,
@@ -4503,6 +4520,7 @@ void Executor::apply(const Command& c) {
                     keep == overlays_.end() ? overlays_before_cpu_write(v.dst, v.size) : std::vector<uint64_t>{};
                 const void* bytes = source == BufferCopySource::Snapshot ? snapshot.data() : reinterpret_cast<const void*>(v.src);
                 memmove(reinterpret_cast<void*>(v.dst), bytes, v.size);
+                print_ahead::wrote(v.dst, v.size);
                 cpu_wrote_mirrors(v.dst, v.size);
                 if (keep != overlays_.end()) {
                     patch_overlay(keep, v.dst, v.size);
@@ -4546,6 +4564,7 @@ void Executor::apply(const Command& c) {
                         if (logged++ < 4) NVN_LOG("CopyBufferToTexture desde un buffer que escribió la GPU: se copia la memoria\n");
                     }
                     write_texels_to(*v.dst, &v.dst_view, &v.region, reinterpret_cast<const void*>(v.src), 0, 0);
+                    if (v.dst->storage) print_ahead::wrote(reinterpret_cast<uint64_t>(v.dst->storage), v.dst->layout.total_size());
                 }
             } else if constexpr (std::is_same_v<T, cmd::Barrier>) {
                 nvn_barrier(v.bits);
@@ -4579,6 +4598,7 @@ void Executor::apply(const Command& c) {
                 } else {
                     report[1] = static_cast<uint64_t>(nnosGetSystemTick());  // (the game's tick: os.cpp)
                     memcpy(reinterpret_cast<void*>(v.address), report, sizeof report);
+                    print_ahead::wrote(v.address, sizeof report);
                 }
                 if (frame_ == trace_frame_)
                     NVN_LOG("F ReportCounter tipo %d -> %#llx\n", v.type, static_cast<unsigned long long>(v.address));
@@ -5799,6 +5819,11 @@ bool Executor::cpu_texture_changed(Texture& t) {
     }
     t.checked_frame = frame_;
     const auto t0 = prof_timing_ ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    // (by the thread that goes ahead, if it has got there and says it's the same: print_ahead.h)
+    if (print_ahead::same(texture_print, reinterpret_cast<uint64_t>(t.storage), t.layout.total_size(), t.content_hash)) {
+        t.unchanged_checks = static_cast<uint8_t>(std::min(255, t.unchanged_checks + 1));
+        return false;
+    }
     const bool changed = content_hash(t) != t.content_hash;
     t.unchanged_checks = changed ? 0 : static_cast<uint8_t>(std::min(255, t.unchanged_checks + 1));
     if (prof_timing_) {
@@ -10783,6 +10808,7 @@ VkPipeline Executor::compute_pipeline(const ProgramStage& cs, Layout& l) {
 }
 
 bool Executor::overlay_unchanged(uint64_t address, Overlay& o) {
+    bool look_ahead = o.size > kAheadMin;  // (as in BufferCache::get)
     if (watch_overlays_ && o.watched) {  // vigilado: sin páginas escritas por la CPU desde la última revisión, sigue igual
         overlay_watch_runs_.clear();
         nnsdk::watch::collect(address, o.size, o.watch_keys, &overlay_watch_runs_);
@@ -10794,12 +10820,15 @@ bool Executor::overlay_unchanged(uint64_t address, Overlay& o) {
         // Written at every check (something the CPU rewrites shares its pages): each time costs the faults and the print
         // as well, so its pages are let go and it's back to the print alone.
         if (++o.watch_hits >= kOverlayWatchHits) o.watched = false;
+        look_ahead = false;
     } else if (watch_overlays_ && o.size > kOverlayWatchMin && o.watch_hits < kOverlayWatchHits && nnsdk::watch::watchable(address, o.size)) {
         // Antes de la huella: lo que la CPU escriba desde aquí salta; lo de antes lo ve la huella de abajo.
         o.watch_keys.clear();
         nnsdk::watch::collect(address, o.size, o.watch_keys, nullptr);
         o.watched = true;
+        look_ahead = false;
     }
+    if (look_ahead && print_ahead::same(range_hash, address, o.size, o.cpu_hash)) return true;
     const auto prof_t0 = prof_now();
     const bool same = range_hash(reinterpret_cast<const uint8_t*>(address), o.size) == o.cpu_hash;
     if (prof_timing_) {
@@ -12700,7 +12729,10 @@ void Executor::dispatch(const cmd::Dispatch& v) {
                              nullptr, 0, nullptr);
         prof_writebacks_++;
         finish(true);  // espera a la GPU; los datos siguen en el staging hasta que se reutilice el contexto
-        for (const Writeback& w : writebacks) memcpy(reinterpret_cast<void*>(w.address), w.staging, w.size);
+        for (const Writeback& w : writebacks) {
+            memcpy(reinterpret_cast<void*>(w.address), w.staging, w.size);
+            print_ahead::wrote(w.address, w.size);
+        }
         begin();
     }
     if (!read_ranges.empty()) read_after_dispatch(*cs, x, y, z, read_ranges, read_inputs);  // DEPURACIÓN
@@ -14060,6 +14092,13 @@ void Executor::profile_frame() {
                 f.vtx.lookups / frames, f.vtx.hashes / frames, f.vtx.hash_bytes / frames / 1048576.0, f.vtx.hash_ns / timed,
                 f.vtx.watched / frames, f.ov_hashes / frames, f.ov_hash_bytes / frames / 1048576.0, f.ov_hash_ns / timed,
                 f.ov_watched / frames, f.pool_scans / frames, f.pool_memo / frames, f.pool_visits / frames);
+        {
+            const print_ahead::Stats a = print_ahead::take_stats();  // (every frame, not only the timed ones)
+            const double all = static_cast<double>(std::max<uint64_t>(frame_ - prof_all_from_, 1));
+            NVN_LOG("memory checks ahead (per frame): %.0f answered by their thread, %.0f it hadn't got to, %.0f new or changed; "
+                    "%.0f prints on it in %.2f ms\n", a.served / all, a.late / all, a.other / all, a.prints / all,
+                    a.ns / 1e6 / all);
+        }
         NVN_LOG("perfil fino sets (por frame): %.0f del draw anterior, %.0f de la tabla, %.0f nuevos (%.0f descriptores, %.0f "
                 "con plantilla): reservar %.2f ms, escribir %.2f ms, enlazar %.2f ms; set 1 sin reenlazar %.0f; pipelines %.0f "
                 "búsquedas (%.0f del memo), %.0f enlaces; layouts del memo %.0f; set 1 con el layout ya hecho %.0f; buffers del draw "
@@ -14292,6 +14331,7 @@ void Executor::return_linear_textures() {
         Texture& t = *c.t;
         const LevelLayout& l = t.layout.levels[0];
         uint8_t* dst = t.storage + l.offset;
+        print_ahead::wrote(reinterpret_cast<uint64_t>(t.storage), t.layout.total_size());
         if (!t.layout.linear) {  // a rare block-linear target (note_texture_gpu_write): swizzled, or rows (photo_rows)
             nnsdk::watch::before_kernel_write(dst, l.size);
             if (photo_rows(t))
