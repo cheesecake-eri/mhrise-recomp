@@ -13,6 +13,9 @@
 //   goes to the driver directly, in its place in the order.
 // - One producer (the executor's submit thread), one consumer; the consumer spins a little when the ring runs empty and
 //   then sleeps on a futex, as the producer does when it must wait for the consumer.
+// - The contents of the descriptor sets made for that command buffer are written there too (cmd_thread_update_sets and
+//   _template), in their place before the bind: a set is new when it's written, and what it points to (views, samplers,
+//   buffers) is only destroyed once the GPU is done with the submission. <data>/no_set_thread: on the submit thread.
 // <data>/no_cmd_thread (read at each submission): every call made on the submit thread, as before.
 
 #include "nnsdk/nvn/cmd_thread.h"
@@ -51,7 +54,7 @@ namespace {
     X(vkCmdUpdateBuffer) X(vkCmdClearDepthStencilImage)
 
 #define CMD_ID(f) E_##f,
-enum : uint32_t { E_WRAP = 0, CMD_DEFERRED(CMD_ID) E_COUNT };
+enum : uint32_t { E_WRAP = 0, CMD_DEFERRED(CMD_ID) E_updateSets, E_updateTemplate, E_COUNT };
 #define CMD_REAL(f) PFN_##f f = nullptr;
 struct Real {
     CMD_DEFERRED(CMD_REAL)
@@ -68,7 +71,8 @@ std::atomic<uint32_t> g_cseq{0}, g_pseq{0};  // futex words: the consumer sleeps
 std::atomic<int> g_csleep{0}, g_pwait{0};
 std::atomic<VkCommandBuffer> g_cb{VK_NULL_HANDLE};
 std::atomic<bool> g_up{false};
-std::atomic<uint64_t> g_calls{0}, g_direct{0}, g_waits{0}, g_wait_ns{0};
+std::atomic<uint64_t> g_calls{0}, g_direct{0}, g_waits{0}, g_wait_ns{0}, g_sets{0};
+bool g_defer_sets = true;  // (the producer's; read at each submission: no_set_thread)
 
 struct Hdr {
     uint32_t id, size;  // size: the whole record, a multiple of 8
@@ -487,28 +491,24 @@ bool is_image(VkDescriptorType t) {
 bool is_texel(VkDescriptorType t) {
     return t == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER || t == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
 }
-VKAPI_ATTR void VKAPI_CALL W_vkCmdPushDescriptorSetKHR(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout layout,
-                                                       uint32_t set, uint32_t count, const VkWriteDescriptorSet* writes) {
-    if (!mine(cb)) return R.vkCmdPushDescriptorSetKHR(cb, bp, layout, set, count, writes);
-    uint32_t n = a8(sizeof(Hdr)) + a8(sizeof(APush)) + bytes<VkWriteDescriptorSet>(count);
+// Descriptor writes in a record: the bytes they take (0: one of them can't be copied), and their copy, where the pointers
+// become offsets within the record
+uint32_t writes_size(const VkWriteDescriptorSet* writes, uint32_t count) {
+    uint32_t n = bytes<VkWriteDescriptorSet>(count);
     for (uint32_t k = 0; k < count; k++) {
         const VkWriteDescriptorSet& wr = writes[k];
-        if (!push_plain(wr)) {
-            order(cb);
-            return R.vkCmdPushDescriptorSetKHR(cb, bp, layout, set, count, writes);
-        }
+        if (!push_plain(wr)) return 0;
         n += is_image(wr.descriptorType)   ? bytes<VkDescriptorImageInfo>(wr.descriptorCount)
              : is_texel(wr.descriptorType) ? bytes<VkBufferView>(wr.descriptorCount)
                                            : bytes<VkDescriptorBufferInfo>(wr.descriptorCount);
     }
-    Writer w{reserve(n), 0};
-    w.put(Hdr{E_vkCmdPushDescriptorSetKHR, n});
-    APush* a = w.put(APush{cb, bp, layout, set, count, 0});
-    a->writes = w.array(writes, count);
-    auto* copies = reinterpret_cast<VkWriteDescriptorSet*>(w.base + a->writes);
+    return n;
+}
+uint32_t put_writes(Writer& w, const VkWriteDescriptorSet* writes, uint32_t count) {
+    const uint32_t off = w.array(writes, count);
+    auto* copies = reinterpret_cast<VkWriteDescriptorSet*>(w.base + off);
     for (uint32_t k = 0; k < count; k++) {
         VkWriteDescriptorSet& c = copies[k];
-        // (the pointers become offsets within the record; play() turns them back)
         if (is_image(c.descriptorType))
             c.pImageInfo = reinterpret_cast<const VkDescriptorImageInfo*>(uintptr_t{w.array(writes[k].pImageInfo, c.descriptorCount)});
         else if (is_texel(c.descriptorType))
@@ -516,8 +516,41 @@ VKAPI_ATTR void VKAPI_CALL W_vkCmdPushDescriptorSetKHR(VkCommandBuffer cb, VkPip
         else
             c.pBufferInfo = reinterpret_cast<const VkDescriptorBufferInfo*>(uintptr_t{w.array(writes[k].pBufferInfo, c.descriptorCount)});
     }
+    return off;
+}
+// On the consumer: the offsets are pointers again, in the record itself (it's this thread's until g_tail passes it)
+VkWriteDescriptorSet* take_writes(const uint8_t* rec, uint32_t off, uint32_t count) {
+    auto* writes = reinterpret_cast<VkWriteDescriptorSet*>(const_cast<uint8_t*>(rec) + off);
+    const auto offset = [](const void* o) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(o)); };
+    for (uint32_t k = 0; k < count; k++) {
+        VkWriteDescriptorSet& c = writes[k];
+        if (is_image(c.descriptorType)) c.pImageInfo = at<VkDescriptorImageInfo>(rec, offset(c.pImageInfo));
+        else if (is_texel(c.descriptorType)) c.pTexelBufferView = at<VkBufferView>(rec, offset(c.pTexelBufferView));
+        else c.pBufferInfo = at<VkDescriptorBufferInfo>(rec, offset(c.pBufferInfo));
+    }
+    return writes;
+}
+
+VKAPI_ATTR void VKAPI_CALL W_vkCmdPushDescriptorSetKHR(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout layout,
+                                                       uint32_t set, uint32_t count, const VkWriteDescriptorSet* writes) {
+    if (!mine(cb)) return R.vkCmdPushDescriptorSetKHR(cb, bp, layout, set, count, writes);
+    const uint32_t size = writes_size(writes, count);
+    if (!size) {
+        order(cb);
+        return R.vkCmdPushDescriptorSetKHR(cb, bp, layout, set, count, writes);
+    }
+    const uint32_t n = a8(sizeof(Hdr)) + a8(sizeof(APush)) + size;
+    Writer w{reserve(n), 0};
+    w.put(Hdr{E_vkCmdPushDescriptorSetKHR, n});
+    APush* a = w.put(APush{cb, bp, layout, set, count, 0});
+    a->writes = put_writes(w, writes, count);
     commit(n);
 }
+
+// The contents of a new descriptor set, written in its place among the calls (cmd_thread_update_sets / _template)
+struct AUpdateSets { uint32_t count, writes; };
+struct AUpdateTemplate { PFN_vkUpdateDescriptorSetWithTemplate update; VkDescriptorSet set; VkDescriptorUpdateTemplate t; uint32_t data; };
+constexpr uint32_t kMaxSetRecord = 1u << 20;  // (a bigger one is written at once, on the submit thread)
 
 // ---- made directly, in order ----------------------------------------------------------------------------------------------
 VKAPI_ATTR void VKAPI_CALL W_vkCmdCopyImageToBuffer(VkCommandBuffer cb, VkImage i, VkImageLayout l, VkBuffer b, uint32_t n,
@@ -680,21 +713,15 @@ void play(const uint8_t* rec, uint32_t id) {
         }
         case E_vkCmdPushDescriptorSetKHR: {
             ARGS(APush);
-            VkWriteDescriptorSet writes[64];
-            const VkWriteDescriptorSet* src = at<VkWriteDescriptorSet>(rec, a.writes);
-            for (uint32_t k = 0; k < a.count && k < 64; k++) {
-                writes[k] = src[k];
-                const auto off = [&](const void* o) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(o)); };
-                if (is_image(writes[k].descriptorType))
-                    writes[k].pImageInfo = at<VkDescriptorImageInfo>(rec, off(src[k].pImageInfo));
-                else if (is_texel(writes[k].descriptorType))
-                    writes[k].pTexelBufferView = at<VkBufferView>(rec, off(src[k].pTexelBufferView));
-                else
-                    writes[k].pBufferInfo = at<VkDescriptorBufferInfo>(rec, off(src[k].pBufferInfo));
-            }
-            R.vkCmdPushDescriptorSetKHR(a.cb, a.bp, a.layout, a.set, std::min<uint32_t>(a.count, 64), writes);
+            R.vkCmdPushDescriptorSetKHR(a.cb, a.bp, a.layout, a.set, a.count, take_writes(rec, a.writes, a.count));
             break;
         }
+        case E_updateSets: {
+            ARGS(AUpdateSets);
+            vkUpdateDescriptorSets(vk()->device, a.count, take_writes(rec, a.writes, a.count), 0, nullptr);
+            break;
+        }
+        case E_updateTemplate: { ARGS(AUpdateTemplate); a.update(vk()->device, a.set, a.t, at<uint8_t>(rec, a.data)); break; }
         default:
             break;
     }
@@ -794,12 +821,39 @@ void cmd_thread_start(VkCommandBuffer cb) {
     if (!g_up.load() || NVN_FLAG("no_cmd_thread")) return;
     // A wrapper missing for a function the executor calls (the driver lacks the extension): those calls go directly,
     // and that's only safe if none were left out; every one the executor uses is above
+    g_defer_sets = !NVN_FLAG("no_set_thread");
     g_cb.store(cb, std::memory_order_relaxed);
+}
+
+void cmd_thread_update_sets(VkCommandBuffer cb, uint32_t count, const VkWriteDescriptorSet* writes) {
+    if (!count) return;
+    const uint32_t size = mine(cb) && g_defer_sets ? writes_size(writes, count) : 0;
+    const uint32_t n = a8(sizeof(Hdr)) + a8(sizeof(AUpdateSets)) + size;
+    if (!size || n > kMaxSetRecord) return vkUpdateDescriptorSets(vk()->device, count, writes, 0, nullptr);
+    Writer w{reserve(n), 0};
+    w.put(Hdr{E_updateSets, n});
+    AUpdateSets* a = w.put(AUpdateSets{count, 0});
+    a->writes = put_writes(w, writes, count);
+    commit(n);
+    g_sets.fetch_add(1, std::memory_order_relaxed);
+}
+
+void cmd_thread_update_template(VkCommandBuffer cb, PFN_vkUpdateDescriptorSetWithTemplate update, VkDescriptorSet set,
+                                VkDescriptorUpdateTemplate t, const uint8_t* data, uint32_t size) {
+    const uint32_t n = a8(sizeof(Hdr)) + a8(sizeof(AUpdateTemplate)) + a8(size);
+    if (!mine(cb) || !g_defer_sets || !size || n > kMaxSetRecord) return update(vk()->device, set, t, data);
+    Writer w{reserve(n), 0};
+    w.put(Hdr{E_updateTemplate, n});
+    AUpdateTemplate* a = w.put(AUpdateTemplate{update, set, t, 0});
+    a->data = w.array(data, size);
+    commit(n);
+    g_sets.fetch_add(1, std::memory_order_relaxed);
 }
 
 void cmd_thread_stop() { stop_if_mine(g_cb.load(std::memory_order_relaxed)); }
 
-void cmd_thread_stats(uint64_t* calls, uint64_t* direct, uint64_t* waits, uint64_t* wait_ns) {
+void cmd_thread_stats(uint64_t* calls, uint64_t* direct, uint64_t* waits, uint64_t* wait_ns, uint64_t* sets) {
+    *sets = g_sets.exchange(0, std::memory_order_relaxed);
     *calls = g_calls.exchange(0, std::memory_order_relaxed);
     *direct = g_direct.exchange(0, std::memory_order_relaxed);
     *waits = g_waits.exchange(0, std::memory_order_relaxed);

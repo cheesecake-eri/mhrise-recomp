@@ -2362,18 +2362,20 @@ private:
         uint8_t* slot_data = nullptr;
         bool cpu_reads = false;  // destination of a GPU copy the game reads back on the CPU (copy_from_overlay)
         bool merged = false;  // hecho por merge_overlays (une rangos: que la CPU lo tire es lo que la unión puede empeorar)
-        // <datos>/watch_overlays: sus páginas vigiladas (nnsdk/watch.h); overlay_unchanged mira si alguna se escribió
-        // antes de pasar a la huella.
+        // Its pages watched (nnsdk/watch.h; <data>/no_watch_overlays turns it off): overlay_unchanged looks whether any was
+        // written before going to the print. watch_hits: checks in a row that found one written.
         bool watched = false;
+        uint8_t watch_hits = 0;
         std::vector<uint64_t> watch_keys;
         uint64_t revision = 0;  // a new one each time the GPU's contents change (gather_snapshots_), even within a submit
     };
-    // Vigilancia de overlays (en vivo, con watch_overlays; apagada por defecto): cada overlay que se usa en un frame se
+    // Vigilancia de overlays (en vivo; no_watch_overlays la apaga): cada overlay que se usa en un frame se
     // revisaba con la huella de su rango entero (los que escriben los compute miden megas). Vigilado, sin páginas escritas
     // por la CPU desde la última revisión, sigue igual sin huella; con alguna, la huella decide como antes. Solo los de más
     // de kOverlayWatchMin (los pequeños comparten página con lo que la CPU escribe en cada frame: saltaría cada vez).
     static constexpr uint64_t kOverlayWatchMin = 64 * 1024;
-    bool watch_overlays_ = false;  // interruptor watch_overlays (read_flags)
+    static constexpr uint8_t kOverlayWatchHits = 8;  // written at this many checks in a row: no longer watched
+    bool watch_overlays_ = false;  // (read_flags)
     std::vector<std::pair<size_t, size_t>> overlay_watch_runs_;
     // kWrittenByCopy: lo llenó una copia en la GPU desde otro overlay (copy_from_overlay): tampoco está en la memoria del
     // juego. Solo para uniones y compactaciones (la devolución sigue con `written`, como antes).
@@ -4231,7 +4233,7 @@ void Executor::read_flags() {
     watch_more_ = !NVN_FLAG("no_watch_more");  // on by default since 1.0.140 (watch_more: the old switch, now the default)
     buffer_cache_.watch = NVN_FLAG("watch_vertices") || watch_more_;
     buffer_cache_.front = !NVN_FLAG("no_vertex_front");
-    watch_overlays_ = NVN_FLAG("watch_overlays");
+    watch_overlays_ = !NVN_FLAG("no_watch_overlays");
     memo_pipeline_ = !NVN_FLAG("no_pipeline_memo");
     fast_bindless_ = !NVN_FLAG("no_fast_bindless");
     readback_copies_ = !NVN_FLAG("no_readback_copies");
@@ -7591,7 +7593,7 @@ VkDescriptorSet Executor::bindless_set(const ProgramStage* const* stages, VkDesc
         writes[k].dstSet = set;
         writes[k].pImageInfo = &infos[firsts[k]];
     }
-    vkUpdateDescriptorSets(vk()->device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+    cmd_thread_update_sets(cmd_, static_cast<uint32_t>(writes.size()), writes.data());
     entry.set = set;
     // Los de envíos anteriores ya no valen (sus pools se vacían en su begin()).
     bindless_cache_.erase(std::remove_if(bindless_cache_.begin(), bindless_cache_.end(),
@@ -8694,7 +8696,8 @@ bool Executor::update_with_template(Layout& l, VkDescriptorSet set, const std::v
         memcpy(template_data_.data() + k * kEntry,
                w.pBufferInfo ? static_cast<const void*>(w.pBufferInfo) : static_cast<const void*>(w.pImageInfo), kEntry);
     }
-    update(vk()->device, set, l.update_template, template_data_.data());
+    cmd_thread_update_template(cmd_, update, set, l.update_template, reinterpret_cast<const uint8_t*>(template_data_.data()),
+                               static_cast<uint32_t>(writes.size() * kEntry));
     return true;
 }
 
@@ -10246,7 +10249,7 @@ void Executor::draw_unmoved(const cmd::Draw& in) {
             if (templates_ && update_with_template(l, set, writes)) {
                 if (prof_timing_) fine_.set_templates++;
             } else {
-                vkUpdateDescriptorSets(vk()->device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+                cmd_thread_update_sets(cmd_, static_cast<uint32_t>(writes.size()), writes.data());
             }
             if (prof_timing_) {
                 fine_.set_update_ns += ns_since(update_t0);
@@ -10785,9 +10788,13 @@ bool Executor::overlay_unchanged(uint64_t address, Overlay& o) {
         nnsdk::watch::collect(address, o.size, o.watch_keys, &overlay_watch_runs_);
         if (overlay_watch_runs_.empty()) {
             if (prof_timing_) fine_.ov_watched++;
+            o.watch_hits = 0;
             return true;
         }
-    } else if (watch_overlays_ && o.size > kOverlayWatchMin && nnsdk::watch::watchable(address, o.size)) {
+        // Written at every check (something the CPU rewrites shares its pages): each time costs the faults and the print
+        // as well, so its pages are let go and it's back to the print alone.
+        if (++o.watch_hits >= kOverlayWatchHits) o.watched = false;
+    } else if (watch_overlays_ && o.size > kOverlayWatchMin && o.watch_hits < kOverlayWatchHits && nnsdk::watch::watchable(address, o.size)) {
         // Antes de la huella: lo que la CPU escriba desde aquí salta; lo de antes lo ve la huella de abajo.
         o.watch_keys.clear();
         nnsdk::watch::collect(address, o.size, o.watch_keys, nullptr);
@@ -12633,7 +12640,7 @@ void Executor::dispatch(const cmd::Dispatch& v) {
         w.pImageInfo = &images.back();
         writes.push_back(w);
     }
-    vkUpdateDescriptorSets(vk()->device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
+    cmd_thread_update_sets(cmd_, static_cast<uint32_t>(writes.size()), writes.data());
     barrier();  // lo que leyeron draws anteriores de un overlay que este compute va a pisar
     // Bound once, after the barrier (a barrier keeps what's bound): the pipeline and the bindless set only when they
     // aren't what the last dispatch left; set 0 is this dispatch's own, always new.
@@ -14068,12 +14075,12 @@ void Executor::profile_frame() {
                 "skipped %.0f\n", f.pso_fast / frames, f.pipe_lookups / frames, compute_binds_skipped_ / all_frames);
         compute_binds_skipped_ = 0;
         {
-            uint64_t calls = 0, direct = 0, waits = 0, wait_ns = 0;
-            cmd_thread_stats(&calls, &direct, &waits, &wait_ns);
+            uint64_t calls = 0, direct = 0, waits = 0, wait_ns = 0, sets = 0;
+            cmd_thread_stats(&calls, &direct, &waits, &wait_ns, &sets);
             if (calls)
                 NVN_LOG("command recording thread (per frame): %.0f calls made on it, %.0f made directly in order; the submit "
-                        "thread waited for it %.0f times, %.2f ms\n",
-                        calls / all_frames, direct / all_frames, waits / all_frames, wait_ns / 1e6 / all_frames);
+                        "thread waited for it %.0f times, %.2f ms; descriptor sets written on it %.0f\n",
+                        calls / all_frames, direct / all_frames, waits / all_frames, wait_ns / 1e6 / all_frames, sets / all_frames);
         }
         NVN_LOG("perfil fino memo de buffers (por frame, por qué no): no guardado %.0f, layout %.0f, envío %.0f, tabla de "
                 "copias %.0f, overlays %.0f, shaders %.0f, rango %.0f, copia caducada %.0f, c0/c2 %.0f, cantidad %.0f; no se "
