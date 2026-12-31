@@ -48,6 +48,7 @@
 #include "nnsdk/nvn/commands.h"
 #include "nnsdk/nvn/index_range.h"
 #include "nnsdk/nvn/print_ahead.h"
+#include "nnsdk/nvn/frame_probe.h"
 #include "nnsdk/nvn/count_check.h"
 #include "nnsdk/watch.h"
 #include "nnsdk/nvn/filters.h"
@@ -1358,6 +1359,8 @@ public:
     void retire_texture(Texture& t);
     void retire_sampler(VkSampler s);
     bool blit(Texture& t, const VkRect2D& crop, VkImage dst, VkFormat format, VkExtent2D extent, VkCommandBuffer cmd);
+    bool hold_present(Texture& t, const VkRect2D& crop, VkFormat format, VkExtent2D screen, PresentSource* out);
+    void release_present(uint64_t held) { presents_released_.store(held, std::memory_order_release); }
     void dump_frame(Texture* presented);
     void profile_frame();
 
@@ -1700,8 +1703,13 @@ private:
             bool end;       // el del final del frame (16 bytes detrás del del comienzo)
         };
         std::vector<Stamp> stamps;
+        bool probed = false;  // (perf_stats) a timestamp at each end too: queries kStampsPerSlot and the next
+        probe::SpanKind probe_kind = probe::kSpanNext;
+        uint64_t probe_frame = 0;
     };
     static constexpr uint32_t kStampsPerSlot = 64;
+    uint64_t probe_frame_ = ~0ull;  // the last frame with a submission begun
+    void read_span(InFlight& f);
     // Tiempos de GPU para la resolución dinámica del juego (ver ReportCounter): un tick de la GPU en ticks de 614,4 MHz
     // (las unidades de NVN), el comienzo del último frame y lo que tardó.
     double stamp_scale_ = 32.0;
@@ -1799,8 +1807,11 @@ private:
         uint64_t bytes = 0;
         VkSampler sampler = VK_NULL_HANDLE;
         uint64_t submit = 0;
+        uint64_t present = 0;  // a present holding its picture when it was retired (hold_present): not before that's on the queue
     };
     std::vector<Retired> retired_;
+    uint64_t presents_held_ = 0;                  // (with g_mutex)
+    std::atomic<uint64_t> presents_released_{0};  // (the Presenter)
     void reap_retired();
     // Caché de pipelines del driver, guardada en la SD: sin ella cada sesión recompila todos los pipelines la
     // primera vez que se ven (tirones al entrar en cada zona).
@@ -1888,9 +1899,12 @@ private:
         InFlight* done[kInFlight];
         int n = 0;
         for (InFlight& f : inflight_)
-            if (f.pending && f.submit <= submit && !f.stamps.empty()) done[n++] = &f;
+            if (f.pending && f.submit <= submit && (!f.stamps.empty() || f.probed)) done[n++] = &f;
         std::sort(done, done + n, [](const InFlight* a, const InFlight* b) { return a->submit < b->submit; });
-        for (int k = 0; k < n; k++) write_stamps(*done[k]);
+        for (int k = 0; k < n; k++) {
+            if (done[k]->probed) read_span(*done[k]);
+            if (!done[k]->stamps.empty()) write_stamps(*done[k]);
+        }
         uint64_t c = completed_.load(std::memory_order_relaxed);
         while (c < submit && !completed_.compare_exchange_weak(c, submit, std::memory_order_acq_rel)) {
         }
@@ -2976,6 +2990,33 @@ private:
     uint64_t prof_section_us_[6] = {};  // en ns (en µs, cada tramo perdía ~0,5 µs por draw)
     uint64_t prof_sub_us_[4] = {};  // descriptores: buffers, texturas, actualizar+enlazar, reservar set
     uint64_t prof_dispatch_us_ = 0, prof_draw_total_us_ = 0;
+    // The steps of a dispatch (in the frames of prof_timing_), ns
+    enum DispatchStep { kDsSplit, kDsOverlays, kDsPassEnd, kDsTextures, kDsPipeline, kDsBlock, kDsBuffers, kDsSets, kDsBarrier, kDsBind, kDsRecord, kDsSteps };
+    static constexpr const char* kDispatchSteps[kDsSteps] = {"splitting", "overlays made ready", "ending the pass", "textures", "pipeline",
+        "driver block", "buffers", "descriptor set", "barrier before", "binding", "dispatch, fills and barrier after"};
+    uint64_t dispatch_ns_[kDsSteps] = {}, dispatch_buffers_ = 0;
+    void dispatch_step(int k, std::chrono::steady_clock::time_point& t) {
+        if (!prof_timing_) return;
+        const auto now = std::chrono::steady_clock::now();
+        dispatch_ns_[k] += std::chrono::duration_cast<std::chrono::nanoseconds>(now - t).count();
+        t = now;
+    }
+    // The steps of a draw's buffers (see step_timing_ in run), in ticks of the CPU's counter, and how each was found
+    enum BufferStep { kBsBefore, kBsRange, kBsOverlay, kBsMirror, kBsReuse, kBsCopy, kBsWrite, kBsAfter, kBsSteps };
+    static constexpr const char* kBufferSteps[kBsSteps] = {"before them", "range and built blocks", "overlay lookup", "mirror lookup",
+        "finding this submission's copy", "copying", "describing", "after them"};
+    bool step_timing_ = false;
+    uint64_t step_frame_ = ~0ull, step_frames_ = 0, step_draws_ = 0;
+    uint64_t step_ticks_[kBsSteps] = {}, step_n_[kBsSteps] = {}, step_overlays_ = 0, step_mirrors_ = 0, step_found_ = 0, step_built_ = 0,
+             step_copied_bytes_ = 0;
+    void buffer_step(int k, uint64_t& t) {
+        if (!step_timing_) return;
+        const uint64_t now = probe::ticks();
+        step_ticks_[k] += now - t;
+        step_n_[k]++;
+        t = now;
+    }
+    void report_probe(double frames, double timed);
     void prof_mark_sub(int k, std::chrono::steady_clock::time_point& t) {
         if (!prof_timing_) return;
         auto now = std::chrono::steady_clock::now();
@@ -3173,7 +3214,7 @@ bool Executor::init() {
         vkCreateFence(c->device, &fi, nullptr, &f.fence);
         VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
         qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
-        qi.queryCount = kStampsPerSlot;
+        qi.queryCount = kStampsPerSlot + 2;  // (the last two: frame_probe.h)
         if (vkCreateQueryPool(c->device, &qi, nullptr, &f.queries) != VK_SUCCESS) f.queries = VK_NULL_HANDLE;
     }
     {
@@ -3185,6 +3226,7 @@ bool Executor::init() {
         stamp_mask_ = bits >= 64 ? ~0ull : (1ull << bits) - 1;
         stamp_scale_ = c->props.limits.timestampPeriod * 0.6144;  // ns por tick x ticks de 614,4 MHz por ns
         if (!bits) for (InFlight& f : inflight_) f.queries = VK_NULL_HANDLE;
+        probe::g_stamp_mask.store(bits ? stamp_mask_ : 0, std::memory_order_relaxed);
         VkQueryPoolCreateInfo pq{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
         pq.queryType = VK_QUERY_TYPE_TIMESTAMP;
         pq.queryCount = kProfMarks;
@@ -3220,8 +3262,7 @@ bool Executor::init() {
         d->serial = next_texture_serial();
     }
     const bool crumbs = NVN_FLAG("breadcrumbs") || NVN_FLAG("breadcrumbs_compute") || NVN_FLAG("breadcrumbs_light");
-    if (crumbs || !NVN_FLAG("no_compute_fill")) crumb_init(crumbs);
-    fill_quirk_ = crumb_map_ && !NVN_FLAG("no_compute_fill");
+    crumb_init(crumbs);
     crumbs_passes_ = !NVN_FLAG("breadcrumbs_compute") && !NVN_FLAG("breadcrumbs_light");
     crumbs_barriers_ = !NVN_FLAG("breadcrumbs_light");
     ready_ = true;
@@ -3316,6 +3357,13 @@ void Executor::begin() {
     vkBeginCommandBuffer(cmd_, &bi);
     cmd_thread_start(cmd_);  // (its vkCmd* calls recorded on the recording thread until vkEndCommandBuffer: cmd_thread.cpp)
     recording_ = true;
+    f.probed = f.queries && NVN_FLAG("perf_stats");
+    if (f.probed) {
+        f.probe_kind = frame_ != probe_frame_ ? probe::kSpanFirst : probe::kSpanNext;
+        probe_frame_ = f.probe_frame = frame_;
+        vkCmdResetQueryPool(cmd_, f.queries, kStampsPerSlot, 2);
+        vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, f.queries, kStampsPerSlot);
+    }
     // Copias de lectura de lo que escribió el envío anterior, al empezar este (al final de cada command buffer
     // coincidían con pérdidas de la GPU). Se entregan cuando termine este envío.
     if (readback_pending_) {
@@ -3353,8 +3401,9 @@ void Executor::finish(bool wait) {
     end_render_pass();
     flush_clears(nullptr);  // borrados diferidos: presentar (otro command buffer) o la CPU pueden leer la textura
     readback_pending_ = NVN_FLAG("use_return") || any_cpu_reads_;  // las copias de lectura de este envío, al principio del siguiente
-    vkEndCommandBuffer(cmd_);
     InFlight& f = inflight_[cur_];
+    if (f.probed) vkCmdWriteTimestamp(cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, f.queries, kStampsPerSlot + 1);
+    vkEndCommandBuffer(cmd_);
     VkContext* c = vk();
     {
         // Reiniciar un fence sí necesita que nadie lo use a la vez (esperarlo, no). Ya está señalado (begin()
@@ -3794,6 +3843,17 @@ int64_t Executor::reserve_margin_ns() {
     return reserve_margin_;
 }
 
+// f's submission is done (with fence_mutex_): how long the GPU was on it (frame_probe.h)
+void Executor::read_span(InFlight& f) {
+    f.probed = false;
+    uint64_t t[2];
+    if (vkGetQueryPoolResults(vk()->device, f.queries, kStampsPerSlot, 2, sizeof t, t, sizeof t[0], VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
+        return;
+    const double ns = vk()->props.limits.timestampPeriod;
+    probe::gpu_span(static_cast<uint64_t>(static_cast<double>(t[0] & stamp_mask_) * ns),
+                    static_cast<uint64_t>(static_cast<double>(t[1] & stamp_mask_) * ns), f.probe_kind, f.probe_frame);
+}
+
 // El envío de f terminó (con fence_mutex_): copia sus timestamps de la GPU a los informes del juego.
 void Executor::write_stamps(InFlight& f) {
     const uint32_t n = static_cast<uint32_t>(f.stamps.size());
@@ -3844,8 +3904,10 @@ void Executor::retire_texture(Texture& t) {
         r.bytes = t.memory.memory ? t.gpu_bytes : 0;
         // El siguiente envío, no el último: el blit de presentar (window.cpp) va a la misma cola con su propio
         // fence, fuera de mi cuenta, y una señal de fence cubre todo lo enviado antes en la cola. (Presentar graba
-        // el blit y lo envía sin soltar g_mutex: no puede quedar un blit de esta imagen por enviar.)
+        // el blit y lo envía sin soltar g_mutex: no puede quedar un blit de esta imagen por enviar. The present that goes
+        // without g_mutex, hold_present, may still be on its way: reap_retired waits for it and counts from there.)
         r.submit = submitted_.load(std::memory_order_relaxed) + 1;
+        r.present = presents_released_.load(std::memory_order_acquire) < presents_held_ ? presents_held_ : 0;
         retired_.push_back(r);
     }
     t.image = VK_NULL_HANDLE;
@@ -3870,7 +3932,13 @@ void Executor::reap_retired() {
     std::vector<uint64_t> serials;
     size_t keep = 0;
     const uint64_t completed = completed_.load(std::memory_order_acquire);
-    for (const Retired& r : retired_) {
+    for (Retired& r : retired_) {
+        if (r.present) {  // (on the queue now? then the next submission is behind it: destroyed when that one is done)
+            if (presents_released_.load(std::memory_order_acquire) >= r.present)
+                r.present = 0, r.submit = std::max(r.submit, submitted_.load(std::memory_order_relaxed) + 1);
+            retired_[keep++] = r;
+            continue;
+        }
         if (r.submit > completed) {
             retired_[keep++] = r;
             continue;
@@ -4105,7 +4173,9 @@ bool Executor::record_overlay_readbacks() {
 }
 
 void Executor::run(const std::vector<const CommandList*>& lists) {
+    probe::Timer lock_timer(probe::kRunLock);
     std::lock_guard lock(g_mutex);
+    lock_timer.stop();
     if (!ready_ && !init()) return;
     auto t0 = std::chrono::steady_clock::now();
     // Perfil de cargas: lo de este envío (lo de fuera de run, p. ej. presentar, también cae aquí).
@@ -4146,6 +4216,9 @@ void Executor::run(const std::vector<const CommandList*>& lists) {
     prof_timing_ = frame_ % kProfileEvery == 0 && (NVN_FLAG("verbose_log") || NVN_FLAG("perf_stats"));
     if (prof_timing_ && prof_timed_frame_ != frame_) prof_timed_frame_ = frame_, prof_timed_frames_++;
     buffer_cache_.prof = prof_timing_ ? &fine_.vtx : nullptr;
+    // The steps of a draw's buffers: some twenty clock reads a draw, so in one frame of 32, and never in one of the above
+    step_timing_ = frame_ % 32 == 4 && (NVN_FLAG("verbose_log") || NVN_FLAG("perf_stats"));
+    if (step_timing_ && step_frame_ != frame_) step_frame_ = frame_, step_frames_++;
     read_flags();
     begin();
     print_ahead::start(frame_, !NVN_FLAG("no_print_ahead"));
@@ -4207,6 +4280,7 @@ void Executor::read_flags() {
     opt_.area = !NVN_FLAG("no_area");
     opt_.ubwc = !NVN_FLAG("no_ubwc");  // solo para las imágenes que se creen a partir de ahora
     pass_end_is_barrier_ = NVN_FLAG("tight_barriers_pass");
+    fill_quirk_ = crumb_map_ && !NVN_FLAG("no_compute_fill");  // (live, between two of the game's submissions)
     merge_passes_ = NVN_FLAG("merged_passes");
     merge_visibility_ = !NVN_FLAG("no_merge_occlusion");
     async_pipelines_ = !NVN_FLAG("no_async_pipelines") && !serial_pipelines_;
@@ -9903,6 +9977,8 @@ void Executor::draw_unmoved(const cmd::Draw& in) {
     prof_mark(1, prof_t);
     // 3. Descriptores: uniform buffers copiados al staging y texturas resueltas por los pools.
     auto prof_sub = prof_now();
+    uint64_t step_t = step_timing_ ? probe::ticks() : 0;
+    step_draws_ += step_timing_;
     // Se reutilizan entre draws. Las writes apuntan dentro de buffers e images: reservados para el máximo de
     // recursos de todas las etapas, nunca se realojan a mitad (con 64 podían quedar colgando).
     static std::vector<VkWriteDescriptorSet> writes;
@@ -10066,6 +10142,7 @@ void Executor::draw_unmoved(const cmd::Draw& in) {
             }
         if (prof_timing_) fine_.buffer_memo++;
     }
+    buffer_step(kBsBefore, step_t);
     for (int s = 0; s < kStages && !memo_hit; s++) {
         if (!st_.stages[s]) continue;
         for (const Resource& r : st_.stages[s]->shader.resources) {
@@ -10135,6 +10212,7 @@ void Executor::draw_unmoved(const cmd::Draw& in) {
                          nvnshader::stage_name(static_cast<Stage>(s)), static_cast<unsigned long long>(frame_));
                 writer_ = b;
             }
+            buffer_step(kBsRange, step_t);
             // Con el pase abierto make_overlay no copia: las uniones ya las hizo prepare_draw_overlays.
             const Overlay* ov = !from_game ? nullptr
                                 : r.kind == Resource::StorageBuffer && r.is_written
@@ -10151,10 +10229,13 @@ void Executor::draw_unmoved(const cmd::Draw& in) {
                 NVN_LOG("F SSBO leído %#llx+%llu: %s%s\n", static_cast<unsigned long long>(range.address),
                         static_cast<unsigned long long>(size), ov ? "de la GPU, último valor:" : "de la memoria", vals.c_str());
             }
+            buffer_step(kBsOverlay, step_t);
             VkDeviceSize mirror_offset = 0;
             const Mirror* mir = !ov && from_game && r.kind == Resource::StorageBuffer && !r.is_written
                                     ? mirror(range.address, range.size, &mirror_offset, false)
                                     : nullptr;
+            buffer_step(kBsMirror, step_t);
+            bool copied_now = false;
             // (where it came from, for the next draw's memo check)
             MemoSource source;
             if (!memo_ok) {
@@ -10170,17 +10251,23 @@ void Executor::draw_unmoved(const cmd::Draw& in) {
             }
             if (ov) {
                 push_buffer(ov->buffer, ov_offset, size);
+                step_overlays_ += step_timing_;
                 source.kind = MemoSource::Overlay;
             } else if (mir) {
                 push_buffer(mir->buffer, mirror_offset, range.size);
+                step_mirrors_ += step_timing_;
                 // (brought up to date once per submit, by the lookup just made: the next draw's memo may reuse it while
                 // it's still this submit's checked copy, unless <data>/no_mirror_memo)
                 if (mirror_memo_) source.kind = MemoSource::MirrorRead, source.buffer = mir->buffer, source.offset = mirror_offset;
                 else memo_unsafe = true, memo_unsafe_why = 10;
             } else if (const auto* hit = from_game ? copied_.find(range.address, size) : nullptr) {
                 push_buffer(hit->first, hit->second, size);  // ya copiado en este envío
+                step_found_ += step_timing_;
                 source.kind = MemoSource::Copied, source.buffer = hit->first, source.offset = hit->second;
             } else {
+                buffer_step(kBsReuse, step_t);  // (looked for and not there)
+                copied_now = true;
+                if (step_timing_) step_copied_bytes_ += size, step_built_ += !from_game;
                 if (from_game && size >= (4u << 20) && NVN_FLAG("measure_changes")) measure_changes(range.address, range.size);
                 Staging::Alloc a = staging_->alloc(size, r.kind == Resource::UniformBuffer ? ubo_align : ssbo_align);
                 if (!a.data) return;
@@ -10194,6 +10281,7 @@ void Executor::draw_unmoved(const cmd::Draw& in) {
                 push_buffer(a.buffer, a.offset, size);
                 if (from_game) source.kind = MemoSource::Copied, source.buffer = a.buffer, source.offset = a.offset;
             }
+            buffer_step(copied_now ? kBsCopy : kBsReuse, step_t);
             if (memo_ok) memo_sources.push_back(std::move(source));
             VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
             w.dstBinding = r.binding;
@@ -10203,6 +10291,7 @@ void Executor::draw_unmoved(const cmd::Draw& in) {
                                    : (dynamic ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
             w.pBufferInfo = &buffers.back();
             writes.push_back(w);
+            buffer_step(kBsWrite, step_t);
         }
     }
     if (!memo_hit) {
@@ -10224,6 +10313,7 @@ void Executor::draw_unmoved(const cmd::Draw& in) {
             m.contents.assign(contents.begin(), contents.end());
         }
     }
+    buffer_step(kBsAfter, step_t);
     prof_mark_sub(0, prof_sub);
     for (const Bound& b : textures) {
         if (b.r->kind == Resource::Image) {  // storage image: sin sampler
@@ -12315,7 +12405,9 @@ void Executor::dispatch(const cmd::Dispatch& v) {
     ProgramStage* cs = st_.compute;
     uint32_t x = v.x, y = v.y, z = v.z;
     dispatches_++;
+    auto step = prof_now();
     maybe_split();
+    dispatch_step(kDsSplit, step);
     // Indirecto: si los argumentos los escribió la GPU (un compute que cuenta el trabajo del siguiente), están en su
     // overlay y se usan desde ahí (vkCmdDispatchIndirect). La memoria del juego tiene lo que dejó la CPU o, con la
     // devolución, lo de un frame anterior: con eso el compute corría con el tamaño de otro frame.
@@ -12417,11 +12509,13 @@ void Executor::dispatch(const cmd::Dispatch& v) {
     // no se ejecutan (sin overlays para ellos) y con writer_ ya puesto (watch_nan). Los argumentos indirectos ya se
     // miraron: si una unión se traga su overlay, su hueco sigue intacto hasta que acabe este envío, y se leen antes.
     const uint32_t snapshot_reads = prepare_dispatch_overlays();
+    dispatch_step(kDsOverlays, step);
     auto skipped = [&](const char* why) {  // DEPURACIÓN
         static int logged = 0;
         if (vigilar_nan_ && logged++ < 64) NVN_LOG("[vigía] dispatch descartado (%s): %s\n", why, writer_.c_str());
     };
     end_render_pass();
+    dispatch_step(kDsPassEnd, step);
     st_.rt_dirty = true;
     const int S = static_cast<int>(Stage::Compute);
     const StageBindings& sb = st_.bindings[S];
@@ -12480,6 +12574,7 @@ void Executor::dispatch(const cmd::Dispatch& v) {
         }
         textures.push_back(b);
     }
+    dispatch_step(kDsTextures, step);
 
     const ProgramStage* stages[kStages] = {};
     stages[S] = cs;
@@ -12493,6 +12588,7 @@ void Executor::dispatch(const cmd::Dispatch& v) {
     Layout& l = early_layout ? *early_layout : layout(stages);
     VkPipeline p = compute_pipeline(*cs, l);
     if (!p) return skipped("sin pipeline");
+    dispatch_step(kDsPipeline, step);
 
     // c0 del driver: handles de textura y tabla de storage buffers (dirección real y tamaño; el shader
     // calcula cada acceso como dirección − base y el buffer enlazado empieza en esa dirección).
@@ -12517,6 +12613,7 @@ void Executor::dispatch(const cmd::Dispatch& v) {
         memcpy(driver + kComputeStorageBase + 16 * k + 8, &size, 4);
     }
 
+    dispatch_step(kDsBlock, step);
     struct Writeback {
         uint8_t* staging;
         uint64_t address;
@@ -12684,6 +12781,8 @@ void Executor::dispatch(const cmd::Dispatch& v) {
         w.pBufferInfo = &buffers.back();
         writes.push_back(w);
     }
+    if (prof_timing_) dispatch_buffers_ += buffers.size();
+    dispatch_step(kDsBuffers, step);
     for (const Bound& b : textures) {
         const bool image = b.r->kind == Resource::Image;
         Texture* t = b.tex && b.tex->image ? b.tex : &dummy_;
@@ -12700,7 +12799,9 @@ void Executor::dispatch(const cmd::Dispatch& v) {
         writes.push_back(w);
     }
     cmd_thread_update_sets(cmd_, static_cast<uint32_t>(writes.size()), writes.data());
+    dispatch_step(kDsSets, step);
     barrier();  // lo que leyeron draws anteriores de un overlay que este compute va a pisar
+    dispatch_step(kDsBarrier, step);
     // Bound once, after the barrier (a barrier keeps what's bound): the pipeline and the bindless set only when they
     // aren't what the last dispatch left; set 0 is this dispatch's own, always new.
     if (!compute_skip_) unbind_compute();
@@ -12728,6 +12829,7 @@ void Executor::dispatch(const cmd::Dispatch& v) {
             bound_compute_bindless_ = bindless;
         }
     }
+    dispatch_step(kDsBind, step);
     prof_gpu_mark("compute");
     if (crumbs_on_) {
         char label[64];
@@ -12750,6 +12852,7 @@ void Executor::dispatch(const cmd::Dispatch& v) {
         crumb_end();
     else if (fill_quirk_)
         vkCmdFillBuffer(cmd_, crumb_buffer_, 12, 4, fill_count_);
+    dispatch_step(kDsRecord, step);
     if (!writebacks.empty()) {
         VkMemoryBarrier hb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};  // las escrituras, visibles para la CPU
         hb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -12835,6 +12938,27 @@ bool Executor::blit(Texture& t, const VkRect2D& crop, VkImage dst, VkFormat form
     b.dstOffsets[0] = {at.x, at.y, 0};
     b.dstOffsets[1] = {at.x + static_cast<int32_t>(out.width), at.y + static_cast<int32_t>(out.height), 1};
     vkCmdBlitImage(cmd, src, VK_IMAGE_LAYOUT_GENERAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &b, VK_FILTER_LINEAR);
+    return true;
+}
+
+// See the declaration (commands.h). The same picture blit() would take, when SGSR 1 takes it straight to the screen: the one
+// way that needs nothing of the executor's but the view. Anything else (a picture filter, another scaler, a crop that
+// doesn't start at the corner) goes the old way, with the lock.
+bool Executor::hold_present(Texture& t, const VkRect2D& crop, VkFormat format, VkExtent2D screen, PresentSource* out) {
+    std::lock_guard lock(g_mutex);
+    if (!ready_ || !t.image || t.desc.width <= 0 || t.desc.height <= 0 || filters::chosen() || !fsr::direct_ready(format, screen))
+        return false;
+    const int32_t x0 = std::clamp<int32_t>(crop.offset.x, 0, t.desc.width), y0 = std::clamp<int32_t>(crop.offset.y, 0, t.desc.height);
+    if (x0 || y0) return false;
+    const int32_t x1 = crop.extent.width ? std::min<int32_t>(static_cast<int32_t>(crop.extent.width), t.desc.width) : t.desc.width;
+    const int32_t y1 = crop.extent.height ? std::min<int32_t>(static_cast<int32_t>(crop.extent.height), t.desc.height) : t.desc.height;
+    out->view = view(t, TextureViewDesc{}, false);
+    if (!out->view) return false;
+    out->size = {static_cast<uint32_t>(t.desc.width), static_cast<uint32_t>(t.desc.height)};
+    out->viewport = {static_cast<uint32_t>(x1), static_cast<uint32_t>(y1)};
+    g_output_aspect.store(static_cast<float>(t.desc.width) / static_cast<float>(t.desc.height), std::memory_order_relaxed);
+    fsr_guard_off_ = false, fsr_guard_frames_ = 0;  // (as blit() with SGSR)
+    out->held = ++presents_held_;
     return true;
 }
 
@@ -13855,6 +13979,91 @@ void Executor::warm_up() {
             failed, low_memory ? "; parado: poca RAM libre" : "");
 }
 
+// The waits, the GPU's use and the steps of a dispatch and of a draw's buffers (frame_probe.h)
+void Executor::report_probe(double frames, double timed) {
+    struct Got {
+        double ms, n, worst;
+    } got[probe::kWaits];
+    for (int k = 0; k < probe::kWaits; k++) {
+        probe::Cell& c = probe::g_waits[k];
+        got[k] = {static_cast<double>(c.ns.exchange(0, std::memory_order_relaxed)) / 1e6 / frames,
+                  static_cast<double>(c.n.exchange(0, std::memory_order_relaxed)) / frames,
+                  static_cast<double>(c.worst.exchange(0, std::memory_order_relaxed)) / 1e6};
+    }
+    static std::chrono::steady_clock::time_point last{};
+    const auto now = std::chrono::steady_clock::now();
+    const double period = last.time_since_epoch().count() ? std::chrono::duration<double, std::milli>(now - last).count() / frames : 0.0;
+    last = now;
+    const auto ms = [&](probe::Wait w) { return got[w].ms; };
+    NVN_LOG("probe NvnSubmit (ms/frame): frame %.2f = submissions %.2f (of it, for the lock %.2f) + present %.2f (Presenter busy %.2f, "
+            "frame limit %.2f, for the lock %.2f, end of frame %.2f) + nothing queued %.2f before the frame's first submission and %.2f "
+            "between them (%.1f times; the longest %.1f and %.1f)\n", period, ms(probe::kRun), ms(probe::kRunLock), ms(probe::kPresent),
+            ms(probe::kPresenterBusy), ms(probe::kPace), ms(probe::kFrameLock), ms(probe::kFrameEnd), ms(probe::kIdleFirst),
+            ms(probe::kIdleNext), got[probe::kIdleNext].n, got[probe::kIdleFirst].worst, got[probe::kIdleNext].worst);
+    NVN_LOG("probe Presenter (ms/frame): %.2f = for the GPU's old present %.2f + for a screen image %.2f + for the lock %.2f (longest "
+            "%.1f) + recording %.2f + presenting %.2f\n", ms(probe::kShow), ms(probe::kShowFence), ms(probe::kShowImage),
+            ms(probe::kShowLock), got[probe::kShowLock].worst, ms(probe::kShowRecord), ms(probe::kShowQueue));
+    std::string who;
+    {
+        std::lock_guard lock(probe::g_waiters_mutex);
+        std::sort(probe::g_waiters.begin(), probe::g_waiters.end(), [](const auto& a, const auto& b) { return a.ns > b.ns; });
+        for (const probe::Waiter& w : probe::g_waiters) {
+            char b[64];
+            snprintf(b, sizeof b, " '%.15s' %.2f (%.1f times);", w.name, static_cast<double>(w.ns) / 1e6 / frames,
+                     static_cast<double>(w.n) / frames);
+            who += b;
+        }
+        probe::g_waiters.clear();
+    }
+    NVN_LOG("probe game waits (ms/frame): two frames queued %.2f; a sync not replayed yet %.2f, not finished by the GPU %.2f; "
+            "everything finished %.2f; by thread:%s\n", ms(probe::kGamePresent), ms(probe::kGameSyncReplay), ms(probe::kGameSyncGpu),
+            ms(probe::kGameDrain), who.empty() ? " none" : who.c_str());
+    {
+        std::vector<probe::Span> spans, rest;
+        {
+            std::lock_guard lock(probe::g_spans_mutex);
+            spans.swap(probe::g_spans);
+        }
+        const probe::GpuUse u = probe::gpu_use(spans, &rest);
+        const probe::PresentLag lag = probe::present_lag(spans);
+        if (lag.frames)
+            NVN_LOG("probe picture: on the GPU's queue %.2f ms after its frame was done with, begun there %.2f ms after its frame's last "
+                    "work (longest %.1f; over 1 ms in %.0f%% of %llu frames); %.0f%% of them without the executor's lock%s\n",
+                    ms(probe::kShowToQueue), lag.ms, lag.worst_ms, 100.0 * static_cast<double>(lag.late) / static_cast<double>(lag.frames),
+                    static_cast<unsigned long long>(lag.frames), 100.0 * got[probe::kShowDirect].n,
+                    NVN_FLAG("no_direct_present") ? " (no_direct_present)" : "");
+        {
+            std::lock_guard lock(probe::g_spans_mutex);
+            probe::g_spans.insert(probe::g_spans.end(), rest.begin(), rest.end());
+        }
+        if (u.frames)
+            NVN_LOG("probe GPU (ms/frame, %llu frames): working %.2f of %.2f (first submission %.2f, the others %.2f, scaling to the "
+                    "screen %.2f); idle %.2f before a frame's first submission, %.2f before the others, %.2f before the present; never "
+                    "idle in %.0f%% of the frames; fills around dispatches %s\n", static_cast<unsigned long long>(u.frames),
+                    u.busy[0] + u.busy[1] + u.busy[2], u.span, u.busy[0], u.busy[1], u.busy[2], u.idle[0], u.idle[1], u.idle[2],
+                    100.0 * static_cast<double>(u.full) / static_cast<double>(u.frames), fill_quirk_ ? "on" : "off (no_compute_fill)");
+    }
+    std::string steps;
+    char b[96];
+    for (int k = 0; k < kDsSteps; k++) snprintf(b, sizeof b, " %s %.2f;", kDispatchSteps[k], dispatch_ns_[k] / timed), steps += b;
+    NVN_LOG("probe dispatch (ms/frame):%s %.0f buffers\n", steps.c_str(), dispatch_buffers_ / (timed / 1e6));
+    memset(dispatch_ns_, 0, sizeof dispatch_ns_);
+    dispatch_buffers_ = 0;
+    if (step_frames_) {
+        steps.clear();
+        const double n = static_cast<double>(step_frames_), tick = probe::ns_per_tick();
+        for (int k = 0; k < kBsSteps; k++)
+            snprintf(b, sizeof b, " %s %.2f (%.0f);", kBufferSteps[k], step_ticks_[k] * tick / 1e6 / n, step_n_[k] / n), steps += b;
+        NVN_LOG("probe buffers of draws (ms/frame and times, %llu frames, a clock reading %.0f ns):%s %.0f draws; %.0f overlays, %.0f "
+                "mirrors, %.0f found copied, %.0f copied now (%.0f of them built blocks), %.2f MB\n",
+                static_cast<unsigned long long>(step_frames_), probe::tick_cost(), steps.c_str(), step_draws_ / n, step_overlays_ / n,
+                step_mirrors_ / n, step_found_ / n, step_n_[kBsCopy] / n, step_built_ / n, step_copied_bytes_ / n / 1048576.0);
+    }
+    memset(step_ticks_, 0, sizeof step_ticks_);
+    memset(step_n_, 0, sizeof step_n_);
+    step_frames_ = step_draws_ = step_overlays_ = step_mirrors_ = step_found_ = step_built_ = step_copied_bytes_ = 0;
+}
+
 void Executor::profile_frame() {
     // DEPURACIÓN: <datos>/profile_30 lo saca cada 30 frames (con el juego a pocos fps, 300 son minutos).
     const int period = NVN_FLAG("profile_30") ? 30 : 300;
@@ -14122,6 +14331,7 @@ void Executor::profile_frame() {
         NVN_LOG("draw setup (ms/frame): splitting the submission %.2f, arguments and indices %.2f, vertex streams %.2f; draw "
                 "shortcuts %s\n", prof_split_ns_[8] / timed,
                 prof_split_ns_[6] / timed, prof_split_ns_[7] / timed, draw_shortcuts_ ? "on" : "off");
+        report_probe(static_cast<double>(period), timed);
         NVN_LOG("perfil fino huellas (por frame): texturas %.0f revisadas, %.0f huellas de %.1f MB en %.2f ms; caché de vértices "
                 "%.0f búsquedas, %.0f huellas de %.1f MB en %.2f ms (%.0f vigiladas sin huella); overlays %.0f huellas de %.1f MB "
                 "en %.2f ms (%.0f vigilados sin huella); memory pools %.0f búsquedas (%.0f del memo) recorriendo %.0f\n",
@@ -14525,7 +14735,11 @@ public:
             return;
         }
         start_locked();
-        done_cv_.wait(lock, [&] { return presents_pending_ < 2; });  // dos frames por delante como mucho
+        if (presents_pending_ >= 2) {
+            probe::Timer timer(probe::kGamePresent);
+            done_cv_.wait(lock, [&] { return presents_pending_ < 2; });  // dos frames por delante como mucho
+            probe::waited(timer.stop());
+        }
         presents_pending_++;
         jobs_.push_back({{}, &w, index, 0});
         work_cv_.notify_one();
@@ -14540,18 +14754,30 @@ public:
         uint64_t gpu = 0;
         {
             std::unique_lock lock(m_);
-            if (!done_cv_.wait_until(lock, deadline, [&] { return done_ >= ticket; })) return false;
+            if (done_ < ticket) {
+                if (!timeout_ns) return false;
+                probe::Timer timer(probe::kGameSyncReplay);
+                const bool replayed = done_cv_.wait_until(lock, deadline, [&] { return done_ >= ticket; });
+                probe::waited(timer.stop());
+                if (!replayed) return false;
+            }
             auto it = gpu_submit_.lower_bound(ticket);  // los viejos se olvidan: uno posterior también vale
             gpu = it != gpu_submit_.end() ? it->second : gpu_submit_.empty() ? 0 : gpu_submit_.rbegin()->second;
         }
         if (!gpu) return true;
         const auto now = std::chrono::steady_clock::now();
         const uint64_t left = now >= deadline ? 0 : std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now).count();
-        return g_executor.wait_submit(gpu, left);
+        if (!timeout_ns) return g_executor.wait_submit(gpu, left);  // (only asking)
+        probe::Timer timer(probe::kGameSyncGpu);
+        const bool finished = g_executor.wait_submit(gpu, left);
+        probe::waited(timer.stop());
+        return finished;
     }
     void drain() {
+        probe::Timer timer(probe::kGameDrain);
         std::unique_lock lock(m_);
         drain_locked(lock);
+        probe::waited(timer.stop());
     }
     // Una lista que el juego recicla puede estar aún en la cola: se borra cuando se haya reproducido.
     void release(CommandList* list) {
@@ -14604,10 +14830,15 @@ private:
         pthread_setname_np(pthread_self(), "NvnSubmit");
         pin_critical_thread();  // núcleos grandes (os.cpp)
         int nice = 0;
+        bool presented = false;  // (the last job)
         std::unique_lock lock(m_);
         for (;;) {
-            work_cv_.wait(lock, [&] { return !jobs_.empty(); });
+            if (jobs_.empty()) {
+                probe::Timer timer(presented ? probe::kIdleFirst : probe::kIdleNext);
+                work_cv_.wait(lock, [&] { return !jobs_.empty(); });
+            }
             Job job = std::move(jobs_.front());
+            presented = job.window != nullptr;
             jobs_.pop_front();
             busy_ = true;
             lock.unlock();
@@ -14616,11 +14847,17 @@ private:
                 set_thread_nice(nice, "NvnSubmit");
             }
             if (job.window) {
-                nvn::present(*job.window, job.index);
+                {
+                    probe::Timer timer(probe::kPresent);
+                    nvn::present(*job.window, job.index);
+                }
                 lock.lock();
                 presents_pending_--;
             } else {
-                run(job.lists, job.ticket);
+                {
+                    probe::Timer timer(probe::kRun);
+                    run(job.lists, job.ticket);
+                }
                 lock.lock();
             }
             busy_ = false;
@@ -14701,6 +14938,12 @@ bool blit_to_swapchain(Texture& texture, const VkRect2D& crop, VkImage image, Vk
                        VkCommandBuffer cmd) {
     return g_executor.blit(texture, crop, image, format, extent, cmd);
 }
+
+bool hold_present(Texture& texture, const VkRect2D& crop, VkFormat format, VkExtent2D screen, PresentSource* source) {
+    return g_executor.hold_present(texture, crop, format, screen, source);
+}
+void release_present(const PresentSource& source) { g_executor.release_present(source.held); }
+uint64_t frame_number() { return g_executor.frame_; }
 
 QueueMutex& vk_queue_mutex() { return g_queue_mutex; }
 void QueueMutex::lock() {

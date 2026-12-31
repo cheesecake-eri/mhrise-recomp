@@ -248,6 +248,8 @@ bool apply(VkCommandBuffer cmd, VkImageView src, VkFormat format, VkExtent2D ext
     return g_filters.apply(cmd, src, format, extent, image, view);
 }
 
+bool chosen() { return choice().effect > 0; }
+
 bool apply_generated(VkCommandBuffer cmd, VkImageView src, VkFormat format, VkExtent2D extent, VkImage& image,
                      VkImageView& view) {
     return g_generated.apply(cmd, src, format, extent, image, view);

@@ -17,6 +17,12 @@ namespace nvn::fsr {
 bool record(VkCommandBuffer cmd, VkImageView src, VkExtent2D src_extent, VkExtent2D viewport, VkImage dst,
             VkFormat dst_format, VkExtent2D dst_extent, VkOffset2D dst_offset, VkExtent2D screen);
 
+// SGSR 1 straight into the swapchain image, for a present without executor_mutex() (commands.h: hold_present). direct_ready:
+// everything it needs is there (record() makes it, the first frames). record_direct: as record(); false: use record().
+bool direct_ready(VkFormat dst_format, VkExtent2D screen);
+bool record_direct(VkCommandBuffer cmd, VkImageView src, VkExtent2D src_extent, VkExtent2D viewport, VkImage dst,
+                   VkFormat dst_format, VkExtent2D dst_extent, VkOffset2D dst_offset, VkExtent2D screen);
+
 // Before the swapchain is destroyed, with the queue idle (window.cpp): the views and framebuffers of its images go.
 void forget_swapchain();
 

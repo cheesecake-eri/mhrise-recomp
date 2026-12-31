@@ -23,6 +23,7 @@
 #include "nnsdk/nvn/commands.h"
 #include "nnsdk/nvn/driver.h"
 #include "nnsdk/nvn/flags.h"
+#include "nnsdk/nvn/frame_probe.h"
 #include "nnsdk/nvn/fsr.h"
 #include "nnsdk/nvn/hud.h"
 #include "nnsdk/nvn/lsfg/framegen.h"
@@ -48,6 +49,9 @@ struct PresentSlot {
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkSemaphore acquired = VK_NULL_HANDLE, rendered = VK_NULL_HANDLE;
     VkFence done = VK_NULL_HANDLE;
+    VkQueryPool stamps = VK_NULL_HANDLE;  // (perf_stats) a timestamp at each end of cmd: frame_probe.h
+    bool stamped = false;
+    uint64_t frame = 0;  // (whose picture: the stamps')
 };
 struct Presenter {
     VkCommandPool pool = VK_NULL_HANDLE;
@@ -987,8 +991,17 @@ GridPacer g_grid_pacer;
 namespace {
 // The picture on screen: frame generation's pictures, then the real one (blit to a swapchain image and present). On
 // NvnSubmit after the pacing, or with asynchronous presentation on the Presenter thread (see nvn::present).
-void show(nvn::Window& w, nvn::Texture* t) {
+// source: what to read of t without the executor's lock (hold_present), let go of as this returns; nullptr: with the lock.
+// frame, done_at: whose picture it is and when NvnSubmit was done with it (frame_probe.h).
+void show(nvn::Window& w, nvn::Texture* t, const nvn::PresentSource* source, uint64_t frame,
+          std::chrono::steady_clock::time_point done_at) {
     using namespace nvn;
+    struct Release {
+        const PresentSource* source;
+        ~Release() {
+            if (source) release_present(*source);
+        }
+    } release{source};
     VkContext* c = vk();
     std::lock_guard present_lock(g_present_mutex);
     if (!w.swapchain) return;
@@ -1001,7 +1014,19 @@ void show(nvn::Window& w, nvn::Texture* t) {
     PresentSlot& slot = g_presenter.slots[g_presenter.next];
     g_presenter.next = (g_presenter.next + 1) % kPresentSlots;
 
-    vkWaitForFences(c->device, 1, &slot.done, VK_TRUE, UINT64_MAX);  // el de hace kPresentSlots frames
+    probe::Timer show_timer(probe::kShow);
+    {
+        probe::Timer timer(probe::kShowFence);
+        vkWaitForFences(c->device, 1, &slot.done, VK_TRUE, UINT64_MAX);  // el de hace kPresentSlots frames
+    }
+    if (std::exchange(slot.stamped, false)) {
+        uint64_t s[2];
+        const uint64_t mask = probe::g_stamp_mask.load(std::memory_order_relaxed);
+        const double ns = c->props.limits.timestampPeriod;
+        if (vkGetQueryPoolResults(c->device, slot.stamps, 0, 2, sizeof s, s, sizeof s[0], VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+            probe::gpu_span(static_cast<uint64_t>(static_cast<double>(s[0] & mask) * ns),
+                            static_cast<uint64_t>(static_cast<double>(s[1] & mask) * ns), probe::kSpanPresent, slot.frame);
+    }
     FlashProbe& probe = g_probes[&slot - g_presenter.slots];
     // Las muestras de cualquier juego de present ya terminado, no solo las de este (el de hace kPresentSlots frames): el
     // del frame anterior suele estarlo ya, y así la traza cae 2 frames después del destello y no 4 (el 5-11 llegó tarde:
@@ -1010,7 +1035,9 @@ void show(nvn::Window& w, nvn::Texture* t) {
         if (&g_probes[k] == &probe || vkGetFenceStatus(c->device, g_presenter.slots[k].done) == VK_SUCCESS)
             check_probe(g_probes[k]);
     uint32_t image = 0;
+    probe::Timer image_timer(probe::kShowImage);
     VkResult r = vkAcquireNextImageKHR(c->device, w.swapchain, UINT64_MAX, slot.acquired, VK_NULL_HANDLE, &image);
+    image_timer.stop();
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
         NVN_LOG("vkAcquireNextImageKHR: %s\n", vk_result_name(r));
         return;  // el fence sigue señalado (se reinicia después): este contexto no se queda esperando para siempre
@@ -1019,11 +1046,32 @@ void show(nvn::Window& w, nvn::Texture* t) {
 
     // El blit lee la imagen de la textura: desde grabarlo hasta enviarlo, con el lock del ejecutor. Así, si el
     // juego la retira, se libera tras un envío del ejecutor posterior a este (va detrás en la cola).
-    std::unique_lock executor_lock(executor_mutex());
+    // (With source, no lock: the executor keeps what it names until this present is on the queue.)
+    std::unique_lock executor_lock(executor_mutex(), std::defer_lock);
+    const auto take_lock = [&] {
+        probe::Timer lock_timer(probe::kShowLock);
+        executor_lock.lock();
+    };
+    if (!source) take_lock();
+    probe::Timer record_timer(probe::kShowRecord);
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkResetCommandBuffer(slot.cmd, 0);
     vkBeginCommandBuffer(slot.cmd, &bi);
+    if (NVN_FLAG("perf_stats") && probe::g_stamp_mask.load(std::memory_order_relaxed)) {
+        if (!slot.stamps) {
+            VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+            qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+            qi.queryCount = 2;
+            if (vkCreateQueryPool(c->device, &qi, nullptr, &slot.stamps) != VK_SUCCESS) slot.stamps = VK_NULL_HANDLE;
+        }
+        slot.stamped = slot.stamps != VK_NULL_HANDLE;
+        slot.frame = frame;
+        if (slot.stamped) {
+            vkCmdResetQueryPool(slot.cmd, slot.stamps, 0, 2);
+            vkCmdWriteTimestamp(slot.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, slot.stamps, 0);
+        }
+    }
     {  // lo que pintaron los envíos anteriores (en vuelo, misma cola), visible para el blit
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
@@ -1032,17 +1080,27 @@ void show(nvn::Window& w, nvn::Texture* t) {
                              &mb, 0, nullptr, 0, nullptr);
     }
     barrier(slot.cmd, w.images[image], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    VkClearColorValue color{};
-    if (t && t->cleared) memcpy(color.float32, t->clear_color, sizeof color.float32);
+    bool direct = false;
+    if (source) {
+        VkExtent2D out;
+        VkOffset2D at;
+        picture_rect(w.extent, &out, &at);
+        direct = fsr::record_direct(slot.cmd, source->view, source->size, source->viewport, w.images[image], w.format, out, at, w.extent);
+        if (direct) probe::add(probe::kShowDirect, 0);
+        else take_lock();  // (a setting changed since: the old way)
+    }
     // Lo que el juego dibujó en la textura de la ventana, escalado a la pantalla; si aún no hay
     // imagen (no se ha dibujado nada), su último color de borrado.
-    if (!t || !blit_to_swapchain(*t, w.crop, w.images[image], w.format, w.extent, slot.cmd)) {
+    if (!direct && (!t || !blit_to_swapchain(*t, w.crop, w.images[image], w.format, w.extent, slot.cmd))) {
+        VkClearColorValue color{};
+        if (t && t->cleared) memcpy(color.float32, t->clear_color, sizeof color.float32);
         VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         vkCmdClearColorImage(slot.cmd, w.images[image], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &color, 1, &range);
     }
     if (t && NVN_FLAG("capture_flash")) record_probe(probe, slot.cmd, *t, w.crop);
     hud::record(slot.cmd, w.images[image], w.extent, w.format);  // FPS y gráfica, encima del frame
     barrier(slot.cmd, w.images[image], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    if (slot.stamped) vkCmdWriteTimestamp(slot.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, slot.stamps, 1);
     vkEndCommandBuffer(slot.cmd);
 
     VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -1058,7 +1116,10 @@ void show(nvn::Window& w, nvn::Texture* t) {
         std::lock_guard queue_lock(vk_queue_mutex());
         vkQueueSubmit(c->queue, 1, &si, slot.done);
     }
-    executor_lock.unlock();
+    if (executor_lock.owns_lock()) executor_lock.unlock();
+    record_timer.stop();
+    probe::add(probe::kShowToQueue, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                        std::chrono::steady_clock::now() - done_at).count()));
 
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     pi.waitSemaphoreCount = 1;
@@ -1084,6 +1145,7 @@ void show(nvn::Window& w, nvn::Texture* t) {
         pi.pNext = &times;
     }
     {
+        probe::Timer timer(probe::kShowQueue);
         vk_queue_mutex().lock_now();  // (after its own submit, above: slot.rendered)
         std::lock_guard queue_lock(vk_queue_mutex(), std::adopt_lock);
         vkQueuePresentKHR(c->queue, &pi);
@@ -1101,13 +1163,17 @@ struct AsyncPresenter {
     std::condition_variable cv;
     nvn::Window* window = nullptr;
     nvn::Texture* texture = nullptr;
+    nvn::PresentSource source;
+    bool direct = false;  // (source: without the executor's lock)
+    uint64_t frame = 0;
+    std::chrono::steady_clock::time_point done_at{};
     bool busy = false, started = false;
 
     void wait_idle() {
         std::unique_lock lock(m);
         cv.wait(lock, [&] { return !busy; });
     }
-    void post(nvn::Window& w, nvn::Texture* t) {
+    void post(nvn::Window& w, nvn::Texture* t, const nvn::PresentSource* from, uint64_t number) {
         std::lock_guard lock(m);
         if (!started) {
             started = true;
@@ -1115,6 +1181,10 @@ struct AsyncPresenter {
         }
         window = &w;
         texture = t;
+        direct = from != nullptr;
+        if (from) source = *from;
+        frame = number;
+        done_at = std::chrono::steady_clock::now();
         busy = true;
         cv.notify_all();
     }
@@ -1126,8 +1196,12 @@ struct AsyncPresenter {
             cv.wait(lock, [&] { return window != nullptr; });
             nvn::Window* w = std::exchange(window, nullptr);
             nvn::Texture* t = texture;
+            const nvn::PresentSource from = source;
+            const bool held = direct;
+            const uint64_t number = frame;
+            const auto at = done_at;
             lock.unlock();
-            show(*w, t);
+            show(*w, t, held ? &from : nullptr, number, at);
             lock.lock();
             busy = false;
             cv.notify_all();
@@ -1140,7 +1214,10 @@ AsyncPresenter g_presenter_thread;
 void nvn::present(Window& w, int index) {
     VkContext* c = vk();
     if (!c || index < 0 || index >= static_cast<int>(w.textures.size())) return;
-    g_presenter_thread.wait_idle();  // (the last frame's present, with asynchronous presentation: done first)
+    {
+        probe::Timer timer(probe::kPresenterBusy);
+        g_presenter_thread.wait_idle();  // (the last frame's present, with asynchronous presentation: done first)
+    }
     Texture* t = nullptr;
     {
         std::lock_guard present_lock(g_present_mutex);
@@ -1192,7 +1269,10 @@ void nvn::present(Window& w, int index) {
         // 16,7 ms le cuenta al juego como uno entero y lo aceleraría un poco.
         const auto early = std::chrono::milliseconds(period_ns > 20'000'000 ? 2 : 0);
         auto now = clock::now();
-        if (now < next - early) std::this_thread::sleep_until(next - early);
+        if (now < next - early) {
+            probe::Timer timer(probe::kPace);
+            std::this_thread::sleep_until(next - early);
+        }
         next = std::max(next + period, clock::now() + period / 2);
     }
     if (!w.swapchain) {  // sin ventana (en segundo plano): el juego sigue a su ritmo, sin presentar
@@ -1201,12 +1281,20 @@ void nvn::present(Window& w, int index) {
         return;
     }
     if (NVN_FLAG("async_present")) {
-        g_presenter_thread.post(w, t);
+        // Without the executor's lock when it can (hold_present; <data>/no_direct_present, live: with it, as before). Frame
+        // generation and the flash detector read the texture themselves: with it.
+        PresentSource source;
+        const bool direct = t && !NVN_FLAG("no_direct_present") && !NVN_FLAG("lsfg") && !NVN_FLAG("capture_flash") &&
+                            hold_present(*t, w.crop, w.format, w.extent, &source);
+        g_presenter_thread.post(w, t, direct ? &source : nullptr, frame_number());
     } else {
-        show(w, t);
+        show(w, t, nullptr, frame_number(), std::chrono::steady_clock::now());
     }
     {
+        probe::Timer lock_timer(probe::kFrameLock);
         std::lock_guard executor_lock(executor_mutex());  // el frame del ejecutor y sus volcados
+        lock_timer.stop();
+        probe::Timer timer(probe::kFrameEnd);
         debug_dump_frame(t);
         next_frame();
     }
