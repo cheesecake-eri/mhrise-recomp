@@ -9,6 +9,7 @@
 #include "nnsdk/nvn/fsr.h"
 #include "nnsdk/nvn/commands.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <mutex>
@@ -33,6 +34,8 @@ uint32_t find_memory(uint32_t bits, VkMemoryPropertyFlags props) {
         if ((bits & (1u << k)) && (m.memoryTypes[k].propertyFlags & props) == props) return k;
     return UINT32_MAX;
 }
+
+constexpr uint32_t kSgsrConstants = 52;  // (bytes of shaders/sgsr_present.frag's push constants)
 
 class Fsr {
 public:
@@ -210,13 +213,23 @@ private:
         w.pImageInfo = &info;
         push_(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, sgsr_layout_, 0, 1, &w);
         const float iw = static_cast<float>(in.width), ih = static_cast<float>(in.height);
+        // Settings → Display, with SGSR 1 chosen (live): sgsr_edge_threshold and sgsr_edge_cap, of 255, and
+        // sgsr_edge_sharpness. Not there (0): Qualcomm's own values. The generated pictures come through here too, so they
+        // match the real ones. (The shader adds up three differences of brightness for the threshold: past 510 nothing is
+        // an edge. At 0 or less, flat areas would be, and it divides by their contrast.)
+        static LiveNumber threshold("sgsr_edge_threshold"), sharpness("sgsr_edge_sharpness"), cap("sgsr_edge_cap");
+        const float et = threshold.get(), es = sharpness.get(), ec = cap.get();
         struct {
             int32_t x, y, w, h;
             float tex[4];
             float scale[2];
+            float edge[2];
+            float cap;
         } pc{at.x, at.y, static_cast<int32_t>(out.width), static_cast<int32_t>(out.height), {1.0f / iw, 1.0f / ih, iw, ih},
-             {static_cast<float>(viewport.width) / iw, static_cast<float>(viewport.height) / ih}};
-        static_assert(sizeof pc == 40);
+             {static_cast<float>(viewport.width) / iw, static_cast<float>(viewport.height) / ih},
+             {(et > 0.0f ? std::clamp(et, 0.1f, 510.0f) : 8.0f) / 255.0f, es > 0.0f ? std::clamp(es, 0.1f, 50.0f) : 2.0f},
+             (ec > 0.0f ? std::clamp(ec, 1.0f, 255.0f) : 23.0f) / 255.0f};
+        static_assert(sizeof pc == kSgsrConstants);
         vkCmdPushConstants(cmd, sgsr_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
         vkCmdDraw(cmd, 3, 1, 0, 0);
         vkCmdEndRenderPass(cmd);  // (leaves the image in TRANSFER_DST_OPTIMAL, as the caller had it)
@@ -489,10 +502,10 @@ private:
             return no("vkCreateGraphicsPipelines");
         }
 #ifdef HAVE_sgsr_present_frag_SPV
-        // SGSR 1's pass: the same triangle and render pass, its own fragment shader and constants (40 bytes). One that
+        // SGSR 1's pass: the same triangle and render pass, its own fragment shader and constants. One that
         // doesn't build leaves SGSR off (FSR 1 instead), the rest as it is
         if (!sgsr_layout_) {
-            const VkPushConstantRange pc{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 40};
+            const VkPushConstantRange pc{VK_SHADER_STAGE_FRAGMENT_BIT, 0, kSgsrConstants};
             VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
             pl.setLayoutCount = 1;
             pl.pSetLayouts = &present_set_layout_;

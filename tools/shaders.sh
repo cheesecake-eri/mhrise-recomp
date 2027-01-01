@@ -54,7 +54,11 @@ PY
     base=$(basename "$src")
     name="${base%.*}_${base##*.}"
     echo "#define HAVE_${name}_SPV 1"
-    if ! "$GLSLC" -O --target-env=vulkan1.1 "$src" -o "$DIR/$name.spv" 2> "$DIR/$name.err"; then
+    # A mediump shader goes without -O: glslc's optimizer drops a third of the RelaxedPrecision marks, and Turnip then does
+    # that math in 32 bits (SGSR 1 on an Adreno 810: 2.18 ms instead of 1.99)
+    opt=-O
+    grep -q '^precision mediump float' "$src" && opt=-O0
+    if ! "$GLSLC" $opt --target-env=vulkan1.1 "$src" -o "$DIR/$name.spv" 2> "$DIR/$name.err"; then
       cat "$DIR/$name.err" >&2
       exit 1
     fi

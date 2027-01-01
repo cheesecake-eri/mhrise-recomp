@@ -2,9 +2,10 @@
 // Snapdragon Game Super Resolution 1 (SGSR 1) scaling the game's picture straight into the swapchain image (fsr.cpp,
 // Display → Upscaler → SGSR 1): one pass, one output pixel per fragment, no intermediate image (FSR 1 needs two passes
 // and an image between them). Qualcomm's sgsr/v1/include/glsl/sgsr1_shader_mobile.frag
-// (https://github.com/SnapdragonStudios/snapdragon-gsr), its main and configuration as they are, with its texture
+// (https://github.com/SnapdragonStudios/snapdragon-gsr), its main as it is, with its texture
 // coordinate taken from the fragment's place in the picture instead of a vertex output, and the result clamped by the
-// UNORM target as Qualcomm's own clamp does. Under its licence:
+// UNORM target as Qualcomm's own clamp does. Its EdgeThreshold and EdgeSharpness, and how far it may change a pixel,
+// are settings here (pc.edge and pc.cap; Qualcomm's values, 8 / 255, 2 and 23 / 255, unless mhr.ini says otherwise). tools/shaders.sh compiles it without -O. Under its licence:
 //
 //                  Copyright (c) 2025, Qualcomm Innovation Center, Inc. All rights reserved.
 //                              SPDX-License-Identifier: BSD-3-Clause
@@ -29,8 +30,6 @@ precision mediump float;
 precision highp int;
 
 #define OperationMode 1  // RGBA: the green channel stands in for luma
-#define EdgeThreshold 8.0 / 255.0
-#define EdgeSharpness 2.0
 
 layout(set = 0, binding = 0) uniform mediump sampler2D ps0;  // the game's picture, in its texture
 layout(push_constant) uniform Constants {
@@ -38,6 +37,8 @@ layout(push_constant) uniform Constants {
     ivec2 size;    // the picture's size on the screen
     highp vec4 tex;    // the texture: 1 / width, 1 / height, width, height (Qualcomm's ViewportInfo[0])
     highp vec2 scale;  // the part of the texture that's shown: its size over the texture's (0..1)
+    vec2 edge;         // EdgeThreshold, EdgeSharpness
+    float cap;         // the most a pixel may change
 } pc;
 layout(location = 0) out vec4 out_Target0;
 
@@ -60,8 +61,8 @@ void main() {
     highp vec2 in_TEXCOORD0 = (gl_FragCoord.xy - vec2(pc.offset)) / vec2(pc.size) * pc.scale;
 
     int mode = OperationMode;
-    float edgeThreshold = EdgeThreshold;
-    float edgeSharpness = EdgeSharpness;
+    float edgeThreshold = pc.edge.x;
+    float edgeSharpness = pc.edge.y;
 
     vec4 color;
     color.xyz = textureLod(ps0, in_TEXCOORD0.xy, 0.0).xyz;
@@ -115,7 +116,7 @@ void main() {
         float deltaY = finalY - color.w;
 
         // smooth high contrast input
-        deltaY = clamp(deltaY, -23.0 / 255.0, 23.0 / 255.0);
+        deltaY = clamp(deltaY, -pc.cap, pc.cap);
 
         color.x = clamp((color.x + deltaY), 0.0, 1.0);
         color.y = clamp((color.y + deltaY), 0.0, 1.0);

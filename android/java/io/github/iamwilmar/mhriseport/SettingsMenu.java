@@ -27,8 +27,10 @@ import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 import java.util.function.IntSupplier;
+import java.util.function.Supplier;
 
 
 // Settings menu drawn over the game, styled after the game's own menus: dark wine panels with a bronze border, gold
@@ -306,13 +308,35 @@ final class SettingsMenu {
                         "GPU 来不及完成一帧时逐级降低分辨率，有余力时再升高。标准：最低为基础分辨率的 73%，从满分辨率开始。宽范围：最低为一半，每次加载后从低分辨率开始，GPU 跟得上时逐步升高（适合停在 73% 的弱机）。关闭：固定为基础分辨率。立即生效。"),
                 new String[] {tr("Standard (73-100 %)", "标准（73-100%）"), tr("Wide (50-100 %)", "宽范围（50-100%）"), tr("Off", "关")},
                 new String[] {null, "dynres_wide", "no_dynamic_resolution"});
-        exclusive(tr("Upscaler", "超分辨率"),
+        final String[] scalers = {null, "sgsr", "no_fsr"};
+        choice(tr("Upscaler", "超分辨率"),
                 tr("How the 720p picture is taken to the screen. FSR 1 (AMD): two passes, the sharpest. SGSR 1 (Qualcomm's "
                         + "Snapdragon Game Super Resolution): one pass straight to the screen, lighter on the GPU, on any "
                         + "phone. Linear: a plain scale, the cheapest. Applies at once.",
                         "画面放大至屏幕的方式。FSR 1（AMD）：两次处理，最清晰。SGSR 1（高通骁龙游戏超分）：一次处理直接输出到屏幕，GPU 开销更低，适用于所有手机。"
                         + "线性：普通缩放，开销最低。立即生效。"),
-                new String[] {"FSR 1", "SGSR 1", tr("Linear", "线性")}, new String[] {null, "sgsr", "no_fsr"});
+                new String[] {"FSR 1", "SGSR 1", tr("Linear", "线性")}, () -> scaler(scalers), v -> {
+                    for (int i = 1; i < scalers.length; i++) put(scalers[i], i == v);
+                    build();  // (SGSR 1's own rows come or go)
+                });
+        if (scaler(scalers) == 1) {
+            slider("sgsr_edge_threshold", SGSR_THRESHOLDS, 8, tr("SGSR edge threshold", "SGSR 边缘阈值"),
+                    tr("Default: 8 (Qualcomm's own). How strong an edge has to be for SGSR to sharpen it; anything weaker is "
+                            + "scaled smoothly. Lower: fainter detail is sharpened too, noise with it, for a little more GPU. "
+                            + "Higher: softer and lighter; from about 100 little is sharpened, and at 510 nothing. Applies within "
+                            + "a second of letting go.",
+                            "默认值：8（高通默认）。边缘强度达到该值时 SGSR 才会锐化，更弱的部分仅平滑缩放。调低：更细微的细节（包括噪点）也会被锐化，GPU 开销略增；调高：画面更柔和、开销更低，约 100 以上很少锐化，510 时完全不锐化。松手后一秒内生效。"));
+            slider("sgsr_edge_sharpness", SGSR_SHARPNESS, 2, tr("SGSR edge sharpness", "SGSR 边缘锐度"),
+                    tr("Default: 2 (Qualcomm's own). How much SGSR sharpens the edges it finds. Lower: softer, and blurry below 1. "
+                            + "Higher: crisper, but edges can shimmer or turn jagged, more so at a low base resolution; the higher "
+                            + "it is, the less each step adds. Applies within a second of letting go.",
+                            "默认值：2（高通默认）。SGSR 对边缘的锐化强度。调低：更柔和，低于 1 时会模糊；调高：更锐利，但边缘可能闪烁或出现锯齿，基础分辨率较低时更明显；数值越高，每级的变化越小。松手后一秒内生效。"));
+            slider("sgsr_edge_cap", SGSR_CAPS, 23, tr("SGSR sharpening limit", "SGSR 锐化上限"),
+                    tr("Default: 23 (Qualcomm's own). The most SGSR may brighten or darken a pixel, out of 255. Higher: strong, "
+                            + "high-contrast edges get crisper, but more jagged, with more shimmer in motion. Lower: gentler. "
+                            + "255: no limit. Applies within a second of letting go.",
+                            "默认值：23（高通默认）。SGSR 对单个像素亮度的最大改变量（满值 255）。调高：高对比度的强边缘更锐利，但锯齿和移动时的闪烁更明显；调低：更柔和；255 为不限制。松手后一秒内生效。"));
+        }
         choice(tr("Picture filter", "画面滤镜"),
                 tr("A look over the whole picture. Balanced: a little sharper and livelier. Sharpen: detail only. "
                         + "Clarity: local contrast for the game's soft look. Vivid: stronger colour. Cinematic: soft "
@@ -2636,6 +2660,88 @@ final class SettingsMenu {
         list.addView(r);
     }
 
+    // SGSR 1's three values (runtime: nvn/fsr.cpp, draw_sgsr, with the same limits). The threshold's steps grow with it: what
+    // changes the picture most is at the low end
+    private static final float[] SGSR_THRESHOLDS = {0.1f, 0.25f, 0.5f, 0.75f, 1, 1.5f, 2, 2.5f, 3, 3.5f, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
+        14, 15, 16, 18, 20, 22, 24, 26, 28, 30, 32, 36, 40, 44, 48, 56, 64, 80, 96, 128, 160, 192, 256, 320, 384, 448, 510};
+    private static final float[] SGSR_SHARPNESS = new float[114], SGSR_CAPS = new float[68];
+    static {
+        for (int i = 0; i < 100; i++) SGSR_SHARPNESS[i] = (i + 1) / 10f;  // (to 10; then 11 to 20 and up to 50)
+        for (int i = 100; i < 110; i++) SGSR_SHARPNESS[i] = i - 89;
+        System.arraycopy(new float[] {25, 30, 40, 50}, 0, SGSR_SHARPNESS, 110, 4);
+        for (int i = 0; i < 40; i++) SGSR_CAPS[i] = i + 1;  // (to 40; then by 5 to 100, by 10 to 250, and 255)
+        for (int i = 40; i < 52; i++) SGSR_CAPS[i] = 45 + (i - 40) * 5;
+        for (int i = 52; i < 67; i++) SGSR_CAPS[i] = 110 + (i - 52) * 10;
+        SGSR_CAPS[67] = 255;
+    }
+
+    // A number of mhr.ini on a bar with these steps (ascending), and − and + for the next one. What's shown follows the
+    // finger; it's saved when that lets go (each save writes the file). The default leaves no line in it. A value between
+    // steps, typed into the file, is shown as it is.
+    private void slider(String name, float[] steps, float def, String title, String help) {
+        final int last = steps.length - 1;
+        TextView value = text("", 16, GOLD, false);
+        LinearLayout r = rowView(title, value, help);
+        LinearLayout line = (LinearLayout) r.getChildAt(0);
+        TextView minus = smallButton("−"), plus = smallButton("+");
+        line.addView(minus, 1, new LinearLayout.LayoutParams(dp(40), dp(36)));
+        line.addView(plus, 3, new LinearLayout.LayoutParams(dp(40), dp(36)));
+        SeekBar bar = new SeekBar(activity);
+        Supplier<Float> get = () -> iniFloat(name, steps[0], steps[last], def);
+        Consumer<Float> label = v -> value.setText(plain(v) + (v == def ? tr(" (default)", "（默认）") : ""));
+        Runnable show = () -> {
+            final float v = get.get();
+            int at = 0;
+            for (int i = 1; i <= last; i++)
+                if (Math.abs(steps[i] - v) < Math.abs(steps[at] - v)) at = i;
+            bar.setProgress(at);
+            label.accept(v);
+        };
+        IntConsumer save = i -> {
+            if (steps[i] != get.get()) {
+                ini.set(name, steps[i] == def ? null : plain(steps[i]));
+                changed();
+            }
+            show.run();
+        };
+        bar.setMax(last);
+        show.run();
+        bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            private boolean held;
+            @Override
+            public void onProgressChanged(SeekBar b, int i, boolean user) {
+                if (!user) return;
+                label.accept(steps[i]);
+                if (!held) save.accept(i);  // (a controller's or keyboard's arrows)
+            }
+            @Override public void onStartTrackingTouch(SeekBar b) { held = true; }
+            @Override
+            public void onStopTrackingTouch(SeekBar b) {
+                held = false;
+                save.accept(b.getProgress());
+            }
+        });
+        bar.setPadding(dp(22), dp(4), dp(22), dp(12));
+        goldBar(bar);
+        r.addView(bar, 1);
+        minus.setOnClickListener(x -> {
+            int i = last;
+            while (i > 0 && steps[i] >= get.get()) i--;
+            save.accept(i);
+        });
+        plus.setOnClickListener(x -> {
+            int i = 0;
+            while (i < last && steps[i] <= get.get()) i++;
+            save.accept(i);
+        });
+        list.addView(r);
+    }
+
+    // 8 and 0.25, not 8.0 and 2.5E-1
+    private static String plain(float v) {
+        return new java.math.BigDecimal(Float.toString(v)).stripTrailingZeros().toPlainString();
+    }
+
     // ---- game switches --------------------------------------------------------------------------------------------------
 
     static File gameFolder(GameActivity a) {
@@ -2717,6 +2823,23 @@ final class SettingsMenu {
         } catch (NumberFormatException ignored) {
         }
         return def;
+    }
+
+    private float iniFloat(String name, float lo, float hi, float def) {
+        try {
+            final String v = ini.get(name);
+            final float n = v == null ? 0 : Float.parseFloat(v.trim());
+            if (n > 0) return Math.max(lo, Math.min(hi, n));  // (0 or less: as if it weren't there, like the game)
+        } catch (NumberFormatException ignored) {
+        }
+        return def;
+    }
+
+    // Which of an upscaler's switches is on (0: none)
+    private int scaler(String[] files) {
+        for (int i = files.length - 1; i > 0; i--)
+            if (has(files[i])) return i;
+        return 0;
     }
 
     private boolean has(String name) {
