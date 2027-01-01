@@ -53,6 +53,7 @@
 #include "nnsdk/watch.h"
 #include "nnsdk/nvn/filters.h"
 #include "nnsdk/nvn/fsr.h"
+#include "nnsdk/nvn/motion_blur.h"
 #include "nnsdk/nvn/hud.h"
 #include "nnsdk/nvn/lsfg/framegen.h"
 #include "nnsdk/nvn/flags.h"
@@ -1397,6 +1398,16 @@ private:
     void apply(const Command& c);
     void draw(const cmd::Draw& d);
     void draw_unmoved(const cmd::Draw& d);
+    // Motion blur (motion_blur.h): notes the scene's targets and its camera as the game draws, and blurs the scene right
+    // after its temporal antialiasing has kept its copy of it. motion_ is this frame's.
+    void motion_blur_after(const ProgramStage* fs);
+    struct {
+        Texture *velocity = nullptr, *depth = nullptr, *scene = nullptr;
+        uint64_t velocity_frame = ~0ull, scene_frame = ~0ull;
+        VkExtent2D size{};
+        float camera[motion_blur::kCameraBytes / sizeof(float)];
+        bool logged = false;
+    } motion_;
     bool pending_shaders_ready();
     void clear_color(const cmd::ClearColor& c);
     void clear_depth_stencil(const cmd::ClearDepthStencil& c);
@@ -9216,6 +9227,63 @@ void Executor::draw(const cmd::Draw& in) {
     move_hud_element(in);
     draw_unmoved(in);
     restore_hud_element();
+    if (motion_blur::wanted()) motion_blur_after(st_.stages[static_cast<int>(Stage::Fragment)]);
+}
+
+// MH Rise's temporal antialiasing (16.0.1): one full screen draw with the scene, its velocity, its depth and last frame's
+// result, and then a texel for texel copy of what it made, kept for the next frame. Blurring goes after the copy: before
+// it, the blur would go round the history and build up. The copy is also the blur's source, so it needs none of its own.
+constexpr uint64_t kTemporalShader = 0x63bf3e9bacc382e2ull, kTemporalCopyShader = 0x6165571141ad5e15ull;
+
+void Executor::motion_blur_after(const ProgramStage* fs) {
+    const cmd::SetRenderTargets& rt = st_.rt;
+    if (rt.count == 2) {  // the colour pass: the scene and, in RGBA16F, its velocity
+        if (rt.depth && rt.colors[1] && rt.colors[1]->desc.format == 0x29)
+            motion_.velocity = rt.colors[1], motion_.depth = rt.depth, motion_.velocity_frame = frame_;
+        return;
+    }
+    if (!fs || rt.count != 1 || !rt.colors[0]) return;
+    if (fs->print == kTemporalShader) {
+        const BufferRange& u = st_.bindings[static_cast<int>(Stage::Fragment)].uniforms[0];
+        if (!u.address || u.size < motion_blur::kCameraBytes || motion_.velocity_frame != frame_) return;
+        memcpy(motion_.camera, reinterpret_cast<const void*>(u.address), motion_blur::kCameraBytes);
+        motion_.scene = rt.colors[0];
+        motion_.scene_frame = frame_;
+        motion_.size = {static_cast<uint32_t>(std::max(st_.viewport.width, 0.0f)),
+                        static_cast<uint32_t>(std::max(st_.viewport.height, 0.0f))};
+        return;
+    }
+    if (fs->print != kTemporalCopyShader || motion_.scene_frame != frame_ || rt.colors[0] == motion_.scene) return;
+    motion_.scene_frame = ~0ull;  // (once)
+    Texture &scene = *motion_.scene, &copy = *rt.colors[0], &velocity = *motion_.velocity, &depth = *motion_.depth;
+    auto fits = [&](const Texture& t) {
+        return t.image && t.desc.width >= static_cast<int>(motion_.size.width) && t.desc.height >= static_cast<int>(motion_.size.height);
+    };
+    const bool usable = scene.storage_image && scene.vk_format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && copy.vk_format == scene.vk_format &&
+                        copy.desc.width == scene.desc.width && copy.desc.height == scene.desc.height && fits(scene) && fits(copy) &&
+                        fits(velocity) && fits(depth);
+    bool done = false;
+    if (usable) {
+        motion_blur::Scene s{};
+        s.velocity = view(velocity, {}, false);
+        s.depth = view(depth, {}, false);
+        s.source = view(copy, {}, false);
+        s.target = view(scene, {}, false, true);
+        s.size = motion_.size;
+        s.camera = motion_.camera;
+        split_why_ = "motion blur";
+        barrier();  // (the pass ends here, and what it drew can be read)
+        prof_gpu_mark("compute", "motion blur");
+        done = motion_blur::run(cmd_, s);
+        note_gpu_work();
+        unbind_compute();  // (what dispatch() bound is gone)
+    }
+    if (!motion_.logged || frame_ == trace_frame_) {
+        motion_.logged = true;
+        NVN_LOG("motion blur: scene %dx%d drawn at %ux%u, format %d%s: %s\n", scene.desc.width, scene.desc.height, motion_.size.width,
+                motion_.size.height, static_cast<int>(scene.vk_format), scene.storage_image ? "" : " (not writable from a shader)",
+                done ? "blurred" : "left as it was");
+    }
 }
 
 // A draw whose shader is still translating in the background is skipped: in a pass drawn every frame it shows a frame
@@ -13051,10 +13119,10 @@ void Executor::dump_depth(Texture& t, const std::string& name, int layer) {
 
 // DEPURACIÓN: los bits tal cual del mip 0 (para ver NaN/infinitos de un R11G11B10F: el volcado a RGBA8 los pierde).
 void Executor::dump_raw(Texture& t, const std::string& name) {
-    const uint32_t w = t.desc.width, h = t.desc.height;
+    const uint32_t w = t.desc.width, h = t.desc.height, texel = t.vk_format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 : 4;
     begin();
     flush_clears(&t);
-    Staging::Alloc a = staging_->alloc(VkDeviceSize{w} * h * 4, 16);
+    Staging::Alloc a = staging_->alloc(VkDeviceSize{w} * h * texel, 16);
     if (!a.data) return;
     barrier();
     VkBufferImageCopy r{};
@@ -13070,7 +13138,7 @@ void Executor::dump_raw(Texture& t, const std::string& name) {
     if (FILE* f = fopen((dir + "/" + name + ".raw").c_str(), "wb")) {
         uint32_t hdr[3] = {w, h, static_cast<uint32_t>(t.vk_format)};
         fwrite(hdr, sizeof hdr, 1, f);
-        fwrite(src, 1, size_t{w} * h * 4, f);
+        fwrite(src, 1, size_t{w} * h * texel, f);
         fclose(f);
     }
 }
@@ -13211,7 +13279,9 @@ void Executor::dump(Texture& t, const std::string& name, uint32_t layer, int for
     // Profundidad: con un mip pedido (los volcados por capa de NIER_VOLCAR_TEX), esa capa; si no, las primeras 4.
     if (t.image && (t.aspect & VK_IMAGE_ASPECT_DEPTH_BIT) && t.desc.width > 0 && t.desc.height > 0)
         return dump_depth(t, name, forced_mip >= 0 ? static_cast<int>(layer) : -1);
-    if (t.image && t.vk_format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && layer == 0 && forced_mip < 0) dump_raw(t, name);
+    if (t.image && (t.vk_format == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || t.vk_format == VK_FORMAT_R16G16B16A16_SFLOAT) &&
+        layer == 0 && forced_mip < 0)
+        dump_raw(t, name);  // (the velocity target has signs: a picture would lose them)
     if (!t.image || (t.aspect & VK_IMAGE_ASPECT_DEPTH_BIT) || t.desc.width <= 0 || t.desc.height <= 0) return;
     VkContext* c = vk();
     // DEPURACIÓN: las texturas grandes se vuelcan desde un mip más pequeño (que quepa en el staging).

@@ -41,7 +41,7 @@ The frame goes to `/storage/emulated/0/NieR-volcados/`:
 | `fNNNN_rtK.ppm`, `_a.pgm` | Render target K: colour, and alpha as greyscale. |
 | `fNNNN_rtK_p16.pgm` | A depth target as 16-bit greyscale. |
 | `fNNNN_rtK_cL…` | Layer L of an array target, such as the shadow cascades. |
-| `fNNNN_rtK.raw` | Raw bytes, for formats with no picture. |
+| `fNNNN_rtK.raw` | Raw texels after a 12-byte header (width, height, VkFormat): R11G11B10F and RGBA16F targets, the velocity among them. |
 
 In the log, that frame's commands start with `F `:
 

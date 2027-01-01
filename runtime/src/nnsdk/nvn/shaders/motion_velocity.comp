@@ -1,0 +1,51 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Motion blur, pass 1 (motion_blur.cpp): how far each pixel blurs, and the longest of each 16x16 tile.
+// The game's velocity target has the whole movement on the screen (last position - this one, in clip units, y up), the
+// camera's included. What the camera did alone comes from the depth and the two cameras; the rest is the object's own.
+#include "motion_blur.glsl"
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(binding = 0) uniform sampler2D velocity;
+layout(binding = 1) uniform sampler2D depth;
+layout(binding = 3, rgba16f) uniform writeonly image2D motion;  // xy: half the blur, in pixels; z: depth (nearer: bigger)
+layout(binding = 4, rgba16f) uniform writeonly image2D tiles;
+
+shared uint longest;  // length | x | y in 10 + 11 + 11 bits: the largest is the longest
+
+void main() {
+    if (gl_LocalInvocationIndex == 0u) longest = 0u;
+    barrier();
+    const ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (all(lessThan(at, ivec2(p.size)))) {
+        const float d = texelFetch(depth, at, 0).r;
+        vec2 total = texelFetch(velocity, at, 0).xy;
+        const vec2 uv = (vec2(at) + 0.5) / p.size;
+        const vec2 now = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+        const vec4 then = p.reproject * vec4(now, d, 1.0);
+        const vec2 camera = then.w > 0.0 ? then.xy / then.w - now : vec2(0.0);
+        vec2 v;
+        if (p.camera != 0) {
+            v = d > 0.0 ? total : camera;  // (the sky doesn't write its velocity)
+        } else {
+            // The shorter of what it moved in the world and what it moved on the screen: the camera turning leaves the
+            // scenery sharp, and what the camera follows (the hunter running) stays sharp too, as to the eye.
+            const vec2 own = total - camera;
+            v = dot(own * p.size, own * p.size) < dot(total * p.size, total * p.size) ? own : total;
+        }
+        if (dot(v, v) > 1.0 || any(isnan(v)) || any(isinf(v))) v = vec2(0.0);  // half a screen in a frame: a cut, not a movement
+        vec2 px = vec2(-v.x, v.y) * 0.5 * p.size * p.scale;
+        const float len = length(px);
+        if (len < 0.5) px = vec2(0.0);
+        else if (len > p.longest) px *= p.longest / len;
+        imageStore(motion, at, vec4(px, d, 0.0));
+        if (len >= 0.5) {
+            const uvec2 q = uvec2(clamp(px * 8.0 + 1024.0, 0.0, 2047.0));
+            atomicMax(longest, uint(min(len, p.longest) * 8.0) << 22 | q.x << 11 | q.y);
+        }
+    }
+    barrier();
+    if (gl_LocalInvocationIndex == 0u) {
+        const vec2 v = longest == 0u ? vec2(0.0) : (vec2(longest >> 11 & 2047u, longest & 2047u) - 1024.0) / 8.0;
+        imageStore(tiles, ivec2(gl_WorkGroupID.xy), vec4(v, 0.0, 0.0));
+    }
+}

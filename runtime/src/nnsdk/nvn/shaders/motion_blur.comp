@@ -1,0 +1,51 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Motion blur, pass 3 (motion_blur.cpp), only on the tiles something moving reaches: samples along that movement.
+// Each sample counts as the share of the shutter it was over this pixel: a moving thing in front of it (or level with
+// it) whose own blur reaches here, or what shows behind while this pixel's own surface is somewhere else. The rest of
+// the time the pixel is its own colour. So a blade smears over the ground, and a still hunter in front of it stays sharp.
+#include "motion_blur.glsl"
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(binding = 0) uniform sampler2D scene;
+layout(binding = 1) uniform sampler2D motion;
+layout(binding = 2) uniform sampler2D reach;
+layout(binding = 3, r11f_g11f_b10f) uniform writeonly image2D target;
+layout(binding = 5, std430) readonly buffer List {
+    uint count, y, z, pad;
+    uint tile[];
+} list;
+
+void main() {
+    const uint packed_tile = list.tile[gl_WorkGroupID.x];
+    const ivec2 tile = ivec2(packed_tile & 0xffffu, packed_tile >> 16);
+    const ivec2 at = tile * kTile + ivec2(gl_LocalInvocationID.xy), end = ivec2(p.size) - 1;
+    if (any(greaterThan(at, end))) return;
+    const vec3 own = texelFetch(scene, at, 0).rgb;
+    const vec3 here = texelFetch(motion, at, 0).xyz;
+    if (p.debug != 0) {
+        const vec2 v = abs(here.xy) / p.longest;
+        imageStore(target, at, vec4(own * 0.15 + vec3(v.x, v.y, 0.0), 1.0));
+        return;
+    }
+    const vec2 along = texelFetch(reach, tile, 0).xy;
+    const float len = length(along), own_len = length(here.xy);
+    const vec2 dir = along / max(len, 1e-3);
+    const int n = clamp(int(ceil(len * 0.8)), 4, 20);
+    // (each pixel's samples shifted by a different amount: steps turn into a fine grain)
+    const float shift = fract(52.9829189 * fract(dot(vec2(at), vec2(0.06711056, 0.00583715))));
+    const float near = 20.0 / max(here.z, 1e-6);
+    const vec2 texel = 1.0 / vec2(textureSize(scene, 0));
+    vec3 sum = vec3(0.0);
+    for (int i = 0; i < n; i++) {
+        const float t = ((float(i) + shift) / float(n) * 2.0 - 1.0) * len;
+        const vec2 q = clamp(vec2(at) + dir * t, vec2(0.0), vec2(end));
+        const vec3 there = texelFetch(motion, ivec2(q + 0.5), 0).xyz;
+        const float front = clamp(1.0 + (there.z - here.z) * near, 0.0, 1.0);
+        const float behind = clamp(1.0 - (there.z - here.z) * near, 0.0, 1.0);
+        const float far = abs(t);
+        const float w = clamp(front * clamp(length(there.xy) - far + 0.5, 0.0, 1.0) * step(0.5, length(there.xy)) +
+                              behind * clamp(own_len - far + 0.5, 0.0, 1.0) * step(0.5, own_len), 0.0, 1.0);
+        sum += mix(own, textureLod(scene, (q + 0.5) * texel, 0.0).rgb, w);
+    }
+    imageStore(target, at, vec4(sum / float(n), 1.0));
+}

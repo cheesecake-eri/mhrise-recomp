@@ -1,0 +1,30 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Motion blur, pass 2 (motion_blur.cpp): the longest movement that reaches each tile, and the list of the tiles with
+// any. Only those are blurred (an indirect dispatch), so a still picture costs nothing more.
+#include "motion_blur.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D tiles;
+layout(binding = 3, rgba16f) uniform writeonly image2D reach;
+layout(binding = 5, std430) buffer List {
+    uint count, y, z, pad;
+    uint tile[];
+} list;
+
+void main() {
+    const ivec2 at = ivec2(gl_GlobalInvocationID.xy), n = (ivec2(p.size) + kTile - 1) / kTile;
+    if (any(greaterThanEqual(at, n))) return;
+    vec2 best = vec2(0.0);
+    float most = 0.0;
+    for (int y = -p.radius; y <= p.radius; y++)
+        for (int x = -p.radius; x <= p.radius; x++) {
+            const ivec2 t = at + ivec2(x, y);
+            if (any(lessThan(t, ivec2(0))) || any(greaterThanEqual(t, n))) continue;
+            const vec2 v = texelFetch(tiles, t, 0).xy;
+            const float len = length(v);
+            // (from the nearest edge of that tile to this one)
+            if (len > most && len > length(vec2(max(abs(ivec2(x, y)) - 1, ivec2(0))) * float(kTile))) most = len, best = v;
+        }
+    imageStore(reach, at, vec4(best, 0.0, 0.0));
+    if (most > 0.0 || p.debug != 0) list.tile[atomicAdd(list.count, 1u)] = uint(at.x) | uint(at.y) << 16;
+}

@@ -369,6 +369,32 @@ final class SettingsMenu {
                     return n < 50 ? 0 : n < 85 ? 1 : 2;
                 }, v -> ini.set("filter_strength", v == 1 ? null : v == 0 ? "35" : "100"));
 
+        header(tr("Motion blur", "动态模糊"));
+        toggle(tr("Motion blur", "动态模糊"),
+                tr("Blurs what moves fast, by how far it really moved since the last frame: swung weapons, monsters, flying "
+                        + "debris. It makes 30 fps look smoother. The interface is never blurred, and smoke, sparks and other "
+                        + "effects don't blur by themselves. Costs about half a millisecond of GPU per frame, nothing when Off. "
+                        + "Applies within a second.",
+                        "按物体自上一帧以来的实际移动距离，对快速移动的物体进行模糊：挥动的武器、怪物、飞溅的碎块等，使 30 帧看起来更流畅。界面不会被模糊，烟雾、火花等特效自身不产生模糊。"
+                        + "每帧约增加 0.5 毫秒 GPU 开销，关闭时无开销。一秒内生效。"),
+                () -> has("motion_blur") ? 1 : 0, v -> {
+                    put("motion_blur", v != 0);
+                    build();  // (its own rows come or go)
+                });
+        if (has("motion_blur")) {
+            slider("motion_blur_strength", BLUR_STRENGTHS, 50, tr("Motion blur strength", "动态模糊强度"),
+                    tr("Default: 50. How long the blur is, as a share of the movement between two frames: 50 is a film camera's, "
+                            + "100 the whole movement. With 2x frame generation, about half as much looks the same. Applies "
+                            + "within a second of letting go.",
+                            "默认值：50。模糊长度占两帧之间移动距离的百分比：50 相当于电影摄影机，100 为全部移动距离。开启 2 倍补帧时，约一半的数值效果相近。松手后一秒内生效。"));
+            flag(tr("Blur from camera movement", "镜头移动模糊"),
+                    tr("Off: turning or moving the camera leaves the picture sharp, and so does what the camera follows, like your "
+                            + "running hunter; only what moves by itself blurs. On: the whole picture blurs when the camera "
+                            + "moves, for 1 to 1.5 ms more GPU while it does. Applies within a second.",
+                            "关闭：转动或移动镜头时画面保持清晰，镜头跟随的对象（如奔跑中的猎人）也保持清晰，只有自身移动的物体才会模糊。开启：镜头移动时整个画面都会模糊，期间每帧增加约 1 至 1.5 毫秒 GPU 开销。一秒内生效。"),
+                    "motion_blur_camera", false);
+        }
+
         header(tr("Picture", "图像"));
         final String[] caps = {null, "fps_20", "fps_25", "fps_40", "fps_45", "60fps", "fps_90", "fps_120"};
         choice(tr("FPS limit", "帧率上限"),
@@ -2664,6 +2690,7 @@ final class SettingsMenu {
     // changes the picture most is at the low end
     private static final float[] SGSR_THRESHOLDS = {0.1f, 0.25f, 0.5f, 0.75f, 1, 1.5f, 2, 2.5f, 3, 3.5f, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
         14, 15, 16, 18, 20, 22, 24, 26, 28, 30, 32, 36, 40, 44, 48, 56, 64, 80, 96, 128, 160, 192, 256, 320, 384, 448, 510};
+    private static final float[] BLUR_STRENGTHS = {5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80, 85, 90, 95, 100};  // (%)
     private static final float[] SGSR_SHARPNESS = new float[114], SGSR_CAPS = new float[68];
     static {
         for (int i = 0; i < 100; i++) SGSR_SHARPNESS[i] = (i + 1) / 10f;  // (to 10; then 11 to 20 and up to 50)
@@ -2804,7 +2831,7 @@ final class SettingsMenu {
         "capture_button", "count_check", "depth_gequal", "dock_mode", "effects_lower", "effects_lowest", "fast_depth", "fps_20", "fps_25", "fps_40",
         "fps_45", "fps_90", "fps_120", "gpu_occlusion", "hud_battery", "hud_cpu", "hud_frametime", "hud_gpu", "hud_ram", "hud_shaders", "no_hud_battery", "no_hud_cpu",
         "no_hud_frametime", "no_hud_gpu", "no_hud_ram", "no_hud_shaders", "sgsr", "lsfg_no_guard", "keep_dead_functions", "log_lines", "low_memory", "no_format_lists", "memory_saver", "model_detail_high", "model_detail_low", "draw_distance_75", "draw_distance_50", "draw_distance_33", "draw_distance_25",
-        "model_detail_lowest", "model_detail_min", "no_adpf", "no_af", "no_affinity", "no_ao", "no_async_shaders", "no_bindless_arrays", "no_bloom",
+        "model_detail_lowest", "model_detail_min", "motion_blur", "motion_blur_camera", "no_adpf", "no_af", "no_affinity", "no_ao", "no_async_shaders", "no_bindless_arrays", "no_bloom",
         "no_chromatic_aberration", "no_depth_of_field", "no_dynamic_resolution", "dynres_wide", "no_dynamic_shadows",
         "no_effect_ssr", "no_film_grain", "no_foliage_sway", "no_fps", "no_fsr", "no_fxaa", "no_god_rays",
         "no_gpu_occlusion", "no_int_attribs", "no_lens_flare", "no_motion_blur", "no_quad_derivatives", "no_readback_copies",

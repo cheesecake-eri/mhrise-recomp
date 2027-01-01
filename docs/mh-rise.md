@@ -17,9 +17,14 @@ A trace of a village frame (Debug → Capture this frame) shows this order:
 3. **Depth pre-pass:** about 225 draws with depth GEQUAL. **Reversed Z**: near is 1, far is 0.
 4. **Colour pass:** the same meshes again, with depth **EQUAL** against the pre-pass and no depth write, into two
    targets (`R11G11B10F` scene colour and a second `0x29` target). It's a forward renderer: lighting, shadows, probes
-   and decals are all sampled here.
+   and decals are all sampled here. The second target (RGBA16F) is the **velocity**: in xy, where each pixel was last
+   frame minus where it is now, in clip units with y up, from last frame's matrices and bones; zw are 0. The scene's
+   constants have the view-projection at 0x00 and last frame's at 0x120.
 5. **Transparent and effects passes:** particles, smoke and water, into a buffer reduced by `ReducedTransparentBuffer`.
-6. **Post-processing:** a mip chain, bloom, auto exposure (compute), tone mapping. Then the UI at 1280x720, and the
+6. **Temporal antialiasing:** one full screen draw (pixel `63bf3e9bacc382e2`) that reads the scene, the velocity, the depth
+   and last frame's result, then a texel for texel copy of it (`6165571141ad5e15`) for the next frame. The port's motion
+   blur (`motion_blur.h`) runs right after that copy. Effects write no velocity.
+7. **Post-processing:** a mip chain, bloom, auto exposure (compute), tone mapping. Then the UI at 1280x720, and the
    window texture.
 
 What this means for the port:
