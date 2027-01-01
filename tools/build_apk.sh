@@ -58,6 +58,8 @@ javac -Xlint:-options --release 11 -encoding UTF-8 -classpath "$JAR:$STAGE/mod-a
 cp "$BUILD/libnier.so" "$BUILD/libnnsdk.so" "$STAGE/lib/arm64-v8a/"
 # libadrenotools' hooks (a driver of the user's own, runtime/src/nnsdk/nvn/driver.h): they must be in nativeLibraryDir.
 cp $(find "$BUILD/adrenotools" -name 'lib*hook*.so') "$STAGE/lib/arm64-v8a/"
+# The built-in frame generator's motion search for the Hexagon NPU, prebuilt (lsfg/dsp/build.sh); the DSP loads it from there too.
+cp "$ROOT/runtime/src/nnsdk/nvn/lsfg/dsp/libfgflow_skel.so" "$STAGE/lib/arm64-v8a/"
 NOTICE_ARGS=()
 if [ "$LUA_LAB" = 1 ]; then NOTICE_ARGS+=("$BUILD/_deps"); fi
 python3 "$ROOT/tools/apk_notices.py" "$STAGE/assets/licenses" "${NOTICE_ARGS[@]}"

@@ -45,15 +45,6 @@ void drop(const std::string& folder, const char* why) {
     unlink((r + "/probando").c_str());
 }
 
-// La carpeta de las librerías de la app (nativeLibraryDir), donde están los hooks de libadrenotools: la de libnnsdk.so
-std::string library_dir() {
-    Dl_info me{};
-    if (!dladdr(reinterpret_cast<void*>(&load), &me) || !me.dli_fname) return {};
-    std::string dir = me.dli_fname;
-    const size_t slash = dir.rfind('/');
-    return slash == std::string::npos ? std::string() : dir.substr(0, slash + 1);
-}
-
 void* open_custom() {
     const std::string r = root();
     FILE* f = fopen((r + "/elegido").c_str(), "r");
@@ -90,6 +81,15 @@ int from_folder(dl_phdr_info* info, size_t, void* data) {
 }
 
 }  // namespace
+
+// La carpeta de las librerías de la app (nativeLibraryDir), donde están los hooks de libadrenotools: la de libnnsdk.so
+std::string library_dir() {
+    Dl_info me{};
+    if (!dladdr(reinterpret_cast<void*>(&load), &me) || !me.dli_fname) return {};
+    std::string dir = me.dli_fname;
+    const size_t slash = dir.rfind('/');
+    return slash == std::string::npos ? std::string() : dir.substr(0, slash + 1);
+}
 
 bool load(bool system) {
     void* lib = system ? nullptr : open_custom();

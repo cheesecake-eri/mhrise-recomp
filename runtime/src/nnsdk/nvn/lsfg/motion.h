@@ -18,13 +18,17 @@
 //   that the other field doesn't send back (forward-backward check) marks something covered or uncovered, and the
 //   colour comes from the frame that sees it. Where both agree, A and B averaged (bicubic samples, as sharp as the real
 //   frames); a pixel the same in both (the HUD, still scenery) keeps B's.
+// With the NPU (npu.h) steps 1 to 3 and the smaller levels are its work, the same but in fixed point: the GPU makes the finest
+// luma and copies it out, and the flows are copied in for the warp. On an Adreno 810 that leaves it about 4 of its 15 ms.
 // Shaders: shaders/fg_*.comp (tools/shaders.sh). A build whose spirv.h doesn't have them yet can't make one
 // (available() false): the presenter goes on with LSFG alone.
 
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "nnsdk/nvn/lsfg/generator.h"
+#include "nnsdk/nvn/lsfg/npu.h"
 
 namespace nvn::lsfg {
 
@@ -39,16 +43,22 @@ public:
 
     // For a picture of that size and format (the window's). false with the reason (and nothing made) if it fails.
     // flow: the quality, as LSFG's flow scale (0.25 Light, 0.5 Balanced, 1 Sharp)
-    bool create(VkExtent2D extent, VkFormat format, float flow, std::string* why);
+    // npu_folder: with the motion search on the NPU, whose library is in that folder (false if it can't be); null: on the GPU
+    bool create(VkExtent2D extent, VkFormat format, float flow, std::string* why, const std::string* npu_folder = nullptr);
     void destroy();
 
-    const char* name() const override { return "built-in"; }
+    const char* name() const override { return npu_ ? "built-in (NPU)" : "built-in"; }
+    char kind() const override { return npu_ ? 'N' : 'b'; }
     bool initialized() const override { return initialized_; }
     void record_init(VkCommandBuffer cmd) override;
     const Image& input(uint64_t n) const override { return frames_[n % 2]; }
     const Image& output() const override { return output_; }
     void record_shared(VkCommandBuffer cmd, uint64_t n) const override;
     void record_generate(VkCommandBuffer cmd, uint64_t n) const override;
+    bool outside() const override { return npu_ != nullptr; }
+    bool begin(uint64_t n, VkFence done, bool flows) override;
+    Outside finish(uint64_t n) override;
+    std::string about() const override { return npu_ ? npu_->about() : std::string(); }
     bool set_time(float t) override {
         time_ = t;
         return true;
@@ -78,6 +88,7 @@ private:
     bool build_pipelines(std::string* why);
     bool build_images(std::string* why);
     bool build_sets(std::string* why);
+    bool build_buffers(std::string* why);
     // size: the output's (a thread each), or with groups the number of 8x8 groups (fg_patch: one per patch)
     void dispatch(VkCommandBuffer cmd, Pass pass, VkDescriptorSet set, VkExtent2D size, VkExtent2D src, int flags,
                   int extra, bool groups = false) const;
@@ -103,6 +114,20 @@ private:
     Image patches_[2][kLevels], flows_[2][kLevels];  // by way (A to B, B to A) and level
     Image smooth_[2];                                // the finest flows after the median, by way (what the warp reads)
     Image output_;
+
+    // With the NPU: what the CPU carries between the two, by frame (n % 3: the GPU may still be at the last ones)
+    static constexpr int kBuffers = 3;
+    struct Buffer {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        uint8_t* data = nullptr;
+        bool coherent = false;
+    };
+    Buffer luma_out_[kBuffers], flow_in_[kBuffers];
+    VkDeviceSize flow_bytes_ = 0;  // one way's
+    std::unique_ptr<NpuFlow> npu_;
+    uint64_t begun_ = ~0ull;  // the last frame given to it, and whether its flows were asked for
+    bool flows_begun_ = false;
 };
 
 }  // namespace nvn::lsfg

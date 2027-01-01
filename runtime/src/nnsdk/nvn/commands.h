@@ -363,6 +363,13 @@ private:
 QueueMutex& vk_queue_mutex();
 // Waits until the submissions given so far are on the queue. For vkDeviceWaitIdle, with executor_mutex() held (so no new ones).
 void vk_submit_drain();
+// What the submit thread is given waits until let_submits_go(), at most that long: between the generated picture's submission
+// and the real one's, 1 to 2 ms apart, one of the next frame's put 8 ms of its work in front of the real one (with the motion
+// search on the NPU, which has them come later than the next frame's first). The GPU has the first of the two to do meanwhile.
+// While held, QueueMutex::lock_now(), not lock(), which waits for those given.
+void hold_submits(std::chrono::microseconds most);
+void let_submits_go();
+bool submits_held();
 // Lo que el juego suelta (la imagen de una textura, un sampler) puede seguir en un envío pendiente: se
 // destruye cuando la GPU termina el último envío hecho hasta ahora; con la imagen caen sus vistas y
 // framebuffers. Quien toca un objeto que el ejecutor puede estar leyendo toma executor_mutex() (el mismo

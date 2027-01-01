@@ -21,6 +21,8 @@
         android:label="MH Rise port"
         android:icon="@mipmap/ic_launcher"
         android:extractNativeLibs="true">
+        <!-- The way to the Hexagon NPU on a Snapdragon (lsfg/npu.cpp); not there on other phones. -->
+        <uses-native-library android:name="libcdsprpc.so" android:required="false" />
         <activity
             android:name=".SetupActivity"
             android:exported="true"

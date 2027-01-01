@@ -5,6 +5,7 @@
 // them into output().
 
 #include <cstdint>
+#include <string>
 
 #include "nnsdk/nvn/vk.h"
 
@@ -37,6 +38,15 @@ public:
     // (B); 0.5 until it's set. Takes effect in what's recorded after it, and with LSFG it rewrites the chain's
     // constants, so the GPU has to be done with the last generation first. false: this generator can't.
     virtual bool set_time(float t) = 0;
+    // A generator that does part of its work outside the GPU (motion.h on the NPU), between record_shared and record_generate:
+    // once record_shared of frame n is on the queue with a fence, begin(n, fence, flows) has it wait for that and go on by
+    // itself (flows: record_generate of n will follow); then finish(n) before record_generate is recorded. Late: not in time,
+    // this frame goes without a generated picture. Failed: this generator can't go on.
+    enum class Outside { Done, Late, Failed };
+    virtual bool outside() const { return false; }
+    virtual bool begin(uint64_t, VkFence, bool) { return true; }
+    virtual Outside finish(uint64_t) { return Outside::Done; }
+    virtual std::string about() const { return {}; }
     // One more picture for the pair record_generate did (its shared work and flows are kept), at the time set
     virtual void record_again(VkCommandBuffer cmd, uint64_t n) const = 0;
     virtual VkExtent2D extent() const = 0;

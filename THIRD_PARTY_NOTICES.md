@@ -12,6 +12,7 @@ This project is licensed under GPL-3.0-or-later. It uses or includes the followi
 | [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools) | SPIR-V optimizer, built from the copy shipped in the Android NDK | Apache-2.0 (see `runtime/recompiler/LICENSE.SPIRV-Tools`) |
 | [sirit v1.0.5](https://github.com/eden-emulator/sirit/tree/v1.0.5) | SPIR-V emitter used by the shader recompiler | Its source files carry BSD-3-Clause notices. The fork also ships [LICENSE](https://github.com/eden-emulator/sirit/blob/v1.0.5/LICENSE) and [LICENSE.txt](https://github.com/eden-emulator/sirit/blob/v1.0.5/LICENSE.txt). |
 | [SPIRV-Headers](https://github.com/KhronosGroup/SPIRV-Headers) | SPIR-V grammar headers | MIT-style (Khronos) |
+| [lsfg-hexagon](https://github.com/daniel-h-0/lsfg-hexagon) | Declarations of the Hexagon DSP's system calls in `runtime/src/nnsdk/nvn/lsfg/dsp/sys/` (each file names the public sources it was written from) | GPL-3.0-or-later |
 | [{fmt}](https://github.com/fmtlib/fmt) | Formatting library used by Eden's code | MIT |
 | [Boost](https://www.boost.org/) (headers) | Used by Eden's shader recompiler | BSL-1.0 |
 | Android NDK `native_app_glue` | NativeActivity glue | Apache-2.0 |

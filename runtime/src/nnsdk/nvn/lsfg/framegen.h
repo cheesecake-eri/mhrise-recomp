@@ -36,6 +36,14 @@ int64_t spacing_ns();
 // source (commands.h: hold_present): the picture to read without executor_mutex(), and vk_queue_mutex() only around each
 // submit and present; nullptr: t, with both locks throughout.
 int64_t present_generated(Window& w, Texture* t, uint32_t* id = nullptr, const PresentSource* source = nullptr);
+// Frame generation with work outside the GPU (the built-in generator's motion search on the NPU, npu.h): that can go on while
+// the Presenter is on the last frame and NvnSubmit sleeps for the frame limit. wants_early(): this is such a one. prepare(): on
+// NvnSubmit, as the frame ends, its picture to the GPU and then to the NPU; present_generated of the same source goes on from
+// there. It waits for the last frame's present_generated, as far as the generated picture being on the queue.
+// handed_over: with true as NvnSubmit gives a frame to the Presenter; with false when that's done with it.
+bool wants_early();
+void prepare(Window& w, const PresentSource& source);
+void handed_over(bool given);
 // Android's vkQueuePresentKHR waits for the GPU to be done with the picture presented before (queueBuffer, for the fence of
 // the last buffer), and with two a frame it's seldom done: with the queue's lock taken, none of the game's submissions
 // would get through meanwhile. So, without that lock, before each present: wait_presented() waits for it (100 ms at most).

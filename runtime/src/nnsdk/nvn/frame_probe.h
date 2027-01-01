@@ -55,6 +55,11 @@ enum Wait {
     kGenMade,        // (counted) pictures generated, and the real frames without one, by why:
     kGenWarming, kGenHitch, kGenPace, kGenBusy, kGenNoImage,
     // What the screen showed (VK_GOOGLE_display_timing; one each)
+    // The motion search on the NPU (lsfg/npu.h), by frame
+    kNpuEarly,       // (counted) begun as the frame ended, before the frame limit
+    kNpuPrepare,     // NvnSubmit, for that (waiting for the last frame's generated picture to be on the queue included)
+    kNpuWait,        // the Presenter, for it
+    kNpuArrive, kNpuCall, kNpuDsp,  // its thread: for the GPU to finish the picture; the call; the DSP's own time in it
     kSeenGenerated,  // a generated picture, after its present
     kSeenGap,        // the real one, after the generated one before it
     kSeenReal,       // the real one, after NvnSubmit was done with its frame

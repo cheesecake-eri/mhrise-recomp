@@ -656,6 +656,15 @@ final class SettingsMenu {
                 else Drivers.deleteTree(lsfg40);
             });
         }
+        // Only the built-in one can: lsfg/npu.cpp. Where the NPU can't be used the game goes on with the GPU (its log says why)
+        exclusive(tr("Runs on", "运行位置"),
+                (own && !mako ? "" : tr("Only the built-in generator can use the NPU: choose it under Generator first. ", "仅内置算法可使用 NPU，请先在“帧生成算法”中选择内置。"))
+                        + tr("NPU (Snapdragon phones): finding what moved where, most of the work, goes to the phone's AI processor. "
+                        + "The pictures look the same and the GPU has far less to do, which leaves room for a higher Quality Preset; each "
+                        + "picture can reach the screen a little later, more so with the higher presets. If the phone doesn't let the "
+                        + "game use its NPU, the GPU does it. Applies at once.", "NPU（骁龙手机）：将占大部分开销的运动估计交给手机的 AI 处理器。画面效果相同，"
+                        + "GPU 负载大幅降低，可选用更高的质量预设；画面显示可能略有延迟，预设越高越明显。若手机不允许游戏使用 NPU，则仍由 GPU 处理。立即生效。"),
+                new String[] {"GPU", tr("NPU (experimental)", "NPU（实验性）")}, new String[] {null, "fg_npu"});
         if (!makoFiles)
             note(tr("MAKO-FG (experimental): put weights.bin and transport.spv from the MAKO-FG V1.24 release "
                     + "(github.com/eugeniosegala/MAKO-FG, not included: CC BY-NC 4.0, non-commercial use only) in the "
@@ -2684,7 +2693,7 @@ final class SettingsMenu {
     // Every switch the menu has ever written as its own file, so Restore default settings clears old folders too.
     private static final String[] SWITCHES = {
         "ldn_mitm", "ldn_diagnostics",
-        "watch_more", "no_watch_more", "60fps", "adreno_turbo", "fast_textures", "cutout", "system_bars", "cool_down", "no_hud_heat", "no_tight_barriers", "tight_barriers", "barrier_bits", "int_attribs", "gpu_unswizzle", "async_present", "pipeline_threads_1", "pipeline_threads_3", "pipeline_threads_4", "fg_target_60", "fg_target_90", "fg_target_120", "dynamic_state", "vertex_input_state",
+        "watch_more", "no_watch_more", "60fps", "adreno_turbo", "fast_textures", "cutout", "system_bars", "cool_down", "no_hud_heat", "no_tight_barriers", "tight_barriers", "barrier_bits", "int_attribs", "gpu_unswizzle", "async_present", "fg_npu", "pipeline_threads_1", "pipeline_threads_3", "pipeline_threads_4", "fg_target_60", "fg_target_90", "fg_target_120", "dynamic_state", "vertex_input_state",
         "no_dynamic_state", "astc_cache_in_data_folder", "spirv_cache_in_data_folder", "bc_astc", "aspect_16_10", "aspect_21_9", "aspect_4_3", "aspect_stretch", "stretch_16_9", "hud_stretch", "no_native_aspect", "bindless_arrays", "breadcrumbs",
         "capture_button", "count_check", "depth_gequal", "dock_mode", "effects_lower", "effects_lowest", "fast_depth", "fps_20", "fps_25", "fps_40",
         "fps_45", "fps_90", "fps_120", "gpu_occlusion", "hud_battery", "hud_cpu", "hud_frametime", "hud_gpu", "hud_ram", "hud_shaders", "no_hud_battery", "no_hud_cpu",

@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 
+#include "nnsdk/nvn/frame_probe.h"
 #include "nnsdk/nvn/nvn.h"
 #include "nnsdk/nvn/shaders/spirv.h"
 
@@ -35,6 +37,9 @@ constexpr VkFormat kFlowFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
 uint32_t finest_for(float flow) { return flow >= 0.99f ? 2 : flow >= 0.49f ? 3 : 4; }
 constexpr VkFormat kOut = VK_FORMAT_R8G8B8A8_UNORM;
 constexpr VkImageUsageFlags kWork = VK_IMAGE_USAGE_STORAGE_BIT;
+constexpr VkFormat kNpuFlowFormat = VK_FORMAT_R16G16_SFLOAT;  // (as the NPU writes it: only the warp reads it, filtered)
+constexpr uint64_t kPictureWaitNs = 1'000'000'000;            // for the GPU to get to the luma
+constexpr int kFlowWaitMs = 100;                              // for the NPU, when the picture is due
 
 VkFormat unorm(VkFormat f) {  // (an sRGB picture is read and written as its stored values, as LSFG's chain does)
     switch (f) {
@@ -77,7 +82,7 @@ void Motion::add(Image& image, VkExtent2D extent, VkFormat format, VkFormat view
     all_.push_back(&image);
 }
 
-bool Motion::create(VkExtent2D extent, VkFormat format, float flow, std::string* why) {
+bool Motion::create(VkExtent2D extent, VkFormat format, float flow, std::string* why, const std::string* npu_folder) {
     destroy();
     if (!available()) {
         *why = "this build has no shaders for it (tools/shaders.sh)";
@@ -87,7 +92,12 @@ bool Motion::create(VkExtent2D extent, VkFormat format, float flow, std::string*
     format_ = format;
     flow_ = flow;
     finest_ = finest_for(flow);
-    if (!build_pipelines(why) || !build_images(why) || !build_sets(why)) {
+    if (npu_folder) {  // (first: whether there is one decides what else is needed)
+        const VkExtent2D e = div(extent, finest_);
+        npu_ = NpuFlow::create(*npu_folder, e.width, e.height, finest_ >= 4 ? 4 : 6, true, why);
+        if (!npu_) return false;
+    }
+    if (!build_pipelines(why) || !build_images(why) || !build_sets(why) || (npu_ && !build_buffers(why))) {
         destroy();
         return false;
     }
@@ -98,6 +108,14 @@ void Motion::destroy() {
     VkContext* c = vk();
     if (!c) return;
     VkDevice d = c->device;
+    npu_.reset();  // (from here on its thread touches nothing of ours)
+    begun_ = ~0ull;
+    for (Buffer* set : {luma_out_, flow_in_})
+        for (int k = 0; k < kBuffers; k++) {
+            if (set[k].buffer) vkDestroyBuffer(d, set[k].buffer, nullptr);
+            if (set[k].memory) vkFreeMemory(d, set[k].memory, nullptr);
+            set[k] = Buffer{};
+        }
     for (Image* i : all_) {
         if (i->view) vkDestroyImageView(d, i->view, nullptr);
         if (i->image) vkDestroyImage(d, i->image, nullptr);
@@ -194,7 +212,12 @@ bool Motion::build_images(std::string* why) {
     // The levels: a quarter of the picture, then halves, while both sides keep at least 16 texels (two patches)
     levels_ = 0;
     for (VkExtent2D e = div(extent_, finest_); levels_ < kLevels && e.width >= 16 && e.height >= 16; e = div(e, 2)) {
-        for (int i = 0; i < 2; i++) add(lum_[i][levels_], e, kLumaFormat, kLumaFormat, kWork);
+        for (int i = 0; i < 2; i++)
+            add(lum_[i][levels_], e, kLumaFormat, kLumaFormat, npu_ ? kWork | VK_IMAGE_USAGE_TRANSFER_SRC_BIT : kWork);
+        if (npu_) {  // (the rest is the NPU's)
+            levels_ = 1;
+            break;
+        }
         for (int w = 0; w < 2; w++) {
             add(patches_[w][levels_], grid(e), kFieldFormat, kFieldFormat, kWork);
             add(flows_[w][levels_], e, kFlowFormat, kFlowFormat, kWork | VK_IMAGE_USAGE_SAMPLED_BIT);
@@ -202,7 +225,10 @@ bool Motion::build_images(std::string* why) {
         levels_++;
     }
     if (!levels_) return *why = "the picture is too small", false;
-    for (int w = 0; w < 2; w++) add(smooth_[w], flows_[w][0].extent, kFlowFormat, kFlowFormat, kWork | VK_IMAGE_USAGE_SAMPLED_BIT);
+    for (int w = 0; w < 2; w++) {
+        if (npu_) add(smooth_[w], lum_[0][0].extent, kNpuFlowFormat, kNpuFlowFormat, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+        else add(smooth_[w], flows_[w][0].extent, kFlowFormat, kFlowFormat, kWork | VK_IMAGE_USAGE_SAMPLED_BIT);
+    }
     // (the window's own format with a UNORM view for the shader when it's an sRGB one: the blit to the swapchain then
     // converts the made picture as it does the real one)
     add(output_, extent_, srgb ? VK_FORMAT_R8G8B8A8_SRGB : kOut, kOut,
@@ -308,7 +334,7 @@ bool Motion::build_sets(std::string* why) {
         write(luma_set_[p], {{&frames_[p], true}, {&lum_[p][0], false}});
         write(warp_set_[p], {{&frames_[a], true}, {&frames_[p], true}, {&smooth_[0], true}, {&smooth_[1], true},
                              {&output_, false}});
-        for (int l = 0; l < levels_; l++) {
+        for (int l = 0; l < levels_ && !npu_; l++) {
             if (l > 0) {
                 if (!make(kDown, &down_set_[p][l])) return *why = "vkAllocateDescriptorSets", false;
                 write(down_set_[p][l], {{&lum_[p][l - 1], false}, {&lum_[p][l], false}});
@@ -325,13 +351,93 @@ bool Motion::build_sets(std::string* why) {
             }
         }
     }
-    for (int w = 0; w < 2; w++) {  // (the finest flows are by way only: one set each, for both parities)
+    for (int w = 0; w < 2 && !npu_; w++) {  // (the finest flows are by way only: one set each, for both parities)
         if (!make(kMedian, &median_set_[w])) return *why = "vkAllocateDescriptorSets", false;
         write(median_set_[w], {{&flows_[w][0], false}, {&smooth_[w], false}});
     }
     for (size_t k = 0; k < writes.size(); k++) writes[k].pImageInfo = &infos[k];  // (infos no longer grows)
     vkUpdateDescriptorSets(c->device, static_cast<uint32_t>(writes.size()), writes.data(), 0, nullptr);
     return true;
+}
+
+bool Motion::build_buffers(std::string* why) {
+    VkContext* c = vk();
+    const VkExtent2D e = lum_[0][0].extent;
+    flow_bytes_ = VkDeviceSize{e.width} * e.height * 4;
+    for (int k = 0; k < 2 * kBuffers; k++) {
+        const bool out = k < kBuffers;  // (the GPU writes, the CPU reads: cached if there is such memory)
+        Buffer& b = out ? luma_out_[k] : flow_in_[k - kBuffers];
+        VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bi.size = out ? flow_bytes_ : 2 * flow_bytes_;
+        bi.usage = out ? VK_BUFFER_USAGE_TRANSFER_DST_BIT : VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        if (vkCreateBuffer(c->device, &bi, nullptr, &b.buffer) != VK_SUCCESS) return *why = "vkCreateBuffer", false;
+        VkMemoryRequirements req;
+        vkGetBufferMemoryRequirements(c->device, b.buffer, &req);
+        const VkMemoryPropertyFlags visible = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, coherent = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                    cached = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        uint32_t type = UINT32_MAX;
+        for (VkMemoryPropertyFlags want : {out ? visible | cached | coherent : visible | coherent, out ? visible | cached : visible, visible}) {
+            for (uint32_t i = 0; i < c->memory.memoryTypeCount && type == UINT32_MAX; i++)
+                if ((req.memoryTypeBits & (1u << i)) && (c->memory.memoryTypes[i].propertyFlags & want) == want) type = i;
+            if (type != UINT32_MAX) break;
+        }
+        if (type == UINT32_MAX) return *why = "no memory the CPU sees", false;
+        b.coherent = c->memory.memoryTypes[type].propertyFlags & coherent;
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex = type;
+        void* data = nullptr;
+        if (vkAllocateMemory(c->device, &ai, nullptr, &b.memory) != VK_SUCCESS || vkBindBufferMemory(c->device, b.buffer, b.memory, 0) != VK_SUCCESS ||
+            vkMapMemory(c->device, b.memory, 0, VK_WHOLE_SIZE, 0, &data) != VK_SUCCESS)
+            return *why = "no memory for the NPU's pictures", false;
+        b.data = static_cast<uint8_t*>(data);
+        bytes_ += req.size;
+    }
+    return true;
+}
+
+bool Motion::begin(uint64_t n, VkFence done, bool flows) {
+    if (!npu_) return true;
+    const bool follows = begun_ != ~0ull && n == begun_ + 1;  // (the frame before is there: else nothing to compare with)
+    Buffer* from = &luma_out_[n % kBuffers];
+    Buffer* to = &flow_in_[n % kBuffers];
+    const VkDeviceSize bytes = flow_bytes_;
+    VkDevice d = vk()->device;
+    const auto range = [d](const Buffer* b, bool read) {
+        if (b->coherent) return;
+        VkMappedMemoryRange r{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+        r.memory = b->memory;
+        r.size = VK_WHOLE_SIZE;
+        if (read) vkInvalidateMappedMemoryRanges(d, 1, &r);
+        else vkFlushMappedMemoryRanges(d, 1, &r);
+    };
+    const bool begun = npu_->begin(
+        !follows, flows && follows, [d, done] { return vkWaitForFences(d, 1, &done, VK_TRUE, kPictureWaitNs) == VK_SUCCESS; },
+        [from, bytes, range](float* in) {
+            range(from, true);
+            memcpy(in, from->data, bytes);
+        },
+        [to, bytes, range](const uint8_t* ab, const uint8_t* ba) {
+            memcpy(to->data, ab, bytes);
+            memcpy(to->data + bytes, ba, bytes);
+            range(to, false);
+        },
+        kFlowWaitMs);
+    begun_ = begun ? n : ~0ull;
+    flows_begun_ = flows && follows;
+    return begun;
+}
+
+Generator::Outside Motion::finish(uint64_t n) {
+    if (!npu_) return Outside::Done;
+    if (begun_ != n || !flows_begun_) return Outside::Late;
+    NpuFlow::Times t;
+    const NpuFlow::Done r = npu_->wait(kFlowWaitMs, &t);
+    if (r != NpuFlow::Done::Yes) return r == NpuFlow::Done::Late ? Outside::Late : Outside::Failed;
+    probe::add(probe::kNpuArrive, static_cast<uint64_t>(t.arrive * 1e6f));
+    probe::add(probe::kNpuCall, static_cast<uint64_t>(t.call * 1e6f));
+    probe::add(probe::kNpuDsp, static_cast<uint64_t>(t.dsp * 1e6f));
+    return Outside::Done;
 }
 
 void Motion::record_init(VkCommandBuffer cmd) {
@@ -376,6 +482,20 @@ void Motion::dispatch(VkCommandBuffer cmd, Pass pass, VkDescriptorSet set, VkExt
 void Motion::record_shared(VkCommandBuffer cmd, uint64_t n) const {
     const int p = static_cast<int>(n % 2);
     dispatch(cmd, kLuma, luma_set_[p], lum_[p][0].extent, extent_, 0, static_cast<int>(finest_));
+    if (npu_) {  // out to the CPU
+        VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        b.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &b, 0, nullptr, 0, nullptr);
+        VkBufferImageCopy r{};
+        r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        r.imageExtent = {lum_[p][0].extent.width, lum_[p][0].extent.height, 1};
+        vkCmdCopyImageToBuffer(cmd, lum_[p][0].image, VK_IMAGE_LAYOUT_GENERAL, luma_out_[n % kBuffers].buffer, 1, &r);
+        b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        b.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &b, 0, nullptr, 0, nullptr);
+        return;
+    }
     for (int l = 1; l < levels_; l++) {
         compute_barrier(cmd);
         dispatch(cmd, kDown, down_set_[p][l], lum_[p][l].extent, lum_[p][l - 1].extent, 0, 0);
@@ -384,6 +504,20 @@ void Motion::record_shared(VkCommandBuffer cmd, uint64_t n) const {
 
 void Motion::record_generate(VkCommandBuffer cmd, uint64_t n) const {
     const int p = static_cast<int>(n % 2);
+    if (npu_) {  // in from the CPU (finish(n) has been waited for), and the warp
+        for (int w = 0; w < 2; w++) {
+            VkBufferImageCopy r{};
+            r.bufferOffset = w * flow_bytes_;
+            r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            r.imageExtent = {smooth_[w].extent.width, smooth_[w].extent.height, 1};
+            vkCmdCopyBufferToImage(cmd, flow_in_[n % kBuffers].buffer, smooth_[w].image, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+        }
+        VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &b, 0, nullptr, 0, nullptr);
+        return record_again(cmd, n);
+    }
     auto packed = [](VkExtent2D e) { return static_cast<int>(e.width | (e.height << 16)); };
     compute_barrier(cmd);  // (this frame's levels, from record_shared)
     // Light (the lowest quality, for weak GPUs): fewer search steps and bilinear samples in the warp, roughly a third

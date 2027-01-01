@@ -12,6 +12,8 @@
 
 #include <volk.h>
 
+#include <string>
+
 namespace nvn::driver {
 
 // Antes de vkCreateInstance. system: el del sistema aunque haya uno elegido (el reintento de vk.cpp). false: sin Vulkan.
@@ -25,5 +27,7 @@ void give_up(const char* why);
 // Ya se han presentado frames con él
 void works();
 bool custom();
+// The app's own libraries (nativeLibraryDir, with a / at the end): libadrenotools' hooks and the NPU's (lsfg/npu.h)
+std::string library_dir();
 
 }  // namespace nvn::driver

@@ -1037,6 +1037,8 @@ void show(nvn::Window& w, nvn::Texture* t, const nvn::PresentSource* source, uin
     struct Release {
         const PresentSource* source;
         ~Release() {
+            lsfg::handed_over(false);
+            let_submits_go();
             if (source) release_present(*source);
         }
     } release{source};
@@ -1153,9 +1155,12 @@ void show(nvn::Window& w, nvn::Texture* t, const nvn::PresentSource* source, uin
     si.signalSemaphoreCount = 1;
     si.pSignalSemaphores = &slot.rendered;
     {
-        std::lock_guard queue_lock(vk_queue_mutex());
+        if (source && submits_held()) vk_queue_mutex().lock_now();
+        else vk_queue_mutex().lock();
+        std::lock_guard queue_lock(vk_queue_mutex(), std::adopt_lock);
         vkQueueSubmit(c->queue, 1, &si, slot.done);
     }
+    let_submits_go();
     if (executor_lock.owns_lock()) executor_lock.unlock();
     record_timer.stop();
     probe::add(probe::kShowToQueue, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -1262,6 +1267,22 @@ AsyncPresenter g_presenter_thread;
 void nvn::present(Window& w, int index) {
     VkContext* c = vk();
     if (!c || index < 0 || index >= static_cast<int>(w.textures.size())) return;
+    // Without the executor's lock when it can (hold_present; <data>/no_direct_present, live: with it, as before), frame
+    // generation included (<data>/no_direct_framegen, live: with it). The flash detector reads the texture itself: with it.
+    PresentSource source;
+    Texture* held = nullptr;  // (the texture source is of)
+    const auto hold = [&](Texture* t) {
+        const bool direct = t && !NVN_FLAG("no_direct_present") && !(NVN_FLAG("lsfg") && NVN_FLAG("no_direct_framegen")) &&
+                            !NVN_FLAG("capture_flash") && hold_present(*t, w.crop, w.format, w.extent, &source);
+        held = direct ? t : nullptr;
+        return direct;
+    };
+    // The motion search on the NPU begins here, as the frame ends: it has the rest of the Presenter's work on the last frame
+    // and the frame limit's sleep to itself, and is done as a rule when this picture is due. After either of those it came
+    // late, the Presenter was done later for it, and the next one was late again (<data>/no_early_framegen, live: so).
+    const VkSwapchainKHR swapchain = w.swapchain;
+    const bool early = lsfg::wants_early() && swapchain && NVN_FLAG("async_present") && !NVN_FLAG("no_early_framegen");
+    if (early && hold(g_textures.get(w.textures[index]))) lsfg::prepare(w, source);
     {
         probe::Timer timer(probe::kPresenterBusy);
         g_presenter_thread.wait_idle();  // (the last frame's present, with asynchronous presentation: done first)
@@ -1272,6 +1293,7 @@ void nvn::present(Window& w, int index) {
         follow_native_window(w);
         t = g_textures.get(w.textures[index]);
     }
+    if (held && (held != t || swapchain != w.swapchain)) release_present(source), held = nullptr;  // (another window since)
     // Intervalo de presentación de NVN (NieR pide 2: 30 fps, como en la Switch). FIFO solo garantiza
     // uno por vsync, así que el resto lo pone este ritmo. El reloj del juego mide tiempo real (pasos de 1/60 s,
     // entre 1 y 2 por frame): a 60 va a su velocidad, y por debajo de 30 a cámara lenta (eso es NieR; MH Rise mide su
@@ -1323,20 +1345,18 @@ void nvn::present(Window& w, int index) {
         }
         next = std::max(next + period, clock::now() + period / 2);
     }
+    if (!w.swapchain && held) release_present(source);
     if (!w.swapchain) {  // sin ventana (en segundo plano): el juego sigue a su ritmo, sin presentar
         std::lock_guard executor_lock(executor_mutex());
         next_frame();
         return;
     }
     if (NVN_FLAG("async_present")) {
-        // Without the executor's lock when it can (hold_present; <data>/no_direct_present, live: with it, as before), frame
-        // generation included (<data>/no_direct_framegen, live: with it). The flash detector reads the texture itself: with it.
-        PresentSource source;
-        const bool direct = t && !NVN_FLAG("no_direct_present") && !(NVN_FLAG("lsfg") && NVN_FLAG("no_direct_framegen")) &&
-                            !NVN_FLAG("capture_flash") &&
-                            hold_present(*t, w.crop, w.format, w.extent, &source);
+        const bool direct = held || hold(t);
+        lsfg::handed_over(true);
         g_presenter_thread.post(w, t, direct ? &source : nullptr, frame_number());
     } else {
+        if (held) release_present(source);  // (turned off since)
         show(w, t, nullptr, frame_number(), std::chrono::steady_clock::now());
     }
     {

@@ -187,6 +187,21 @@ public:
         const uint64_t target = given_;
         done_.wait(lock, [&] { return handed_.load(std::memory_order_relaxed) >= target; });
     }
+    // None goes on the queue until let_go(), or that long
+    void hold(std::chrono::microseconds most) {
+        std::lock_guard lock(m_);
+        held_until_ = std::chrono::steady_clock::now() + most;
+        held_ = true;
+    }
+    void let_go() {
+        std::lock_guard lock(m_);
+        held_ = false;
+        work_.notify_one();
+    }
+    bool held() {
+        std::lock_guard lock(m_);
+        return held_;
+    }
     bool handed(uint64_t submit) const { return handed_.load(std::memory_order_acquire) >= submit; }
     void wait_handed(uint64_t submit) {
         if (handed(submit)) return;
@@ -229,7 +244,8 @@ private:
     std::atomic<bool> any_failed_{false};
     uint64_t given_ = 0;
     std::atomic<uint64_t> handed_{0};  // the last one on the queue (or failed); written with m_
-    bool started_ = false;
+    bool started_ = false, held_ = false;
+    std::chrono::steady_clock::time_point held_until_{};
     Stats stats_;
 };
 SubmitThread& g_submits = *new SubmitThread;  // (never destroyed: its thread lives as long as the process)
@@ -860,6 +876,8 @@ void SubmitThread::loop() {
     std::unique_lock lock(m_);
     for (;;) {
         work_.wait(lock, [&] { return !jobs_.empty(); });
+        while (held_ && std::chrono::steady_clock::now() < held_until_) work_.wait_until(lock, held_until_);
+        held_ = false;
         const Job job = jobs_.front();
         jobs_.pop_front();
         lock.unlock();
@@ -14023,6 +14041,12 @@ void Executor::report_probe(double frames, double timed) {
                 percent(probe::kGenNoImage), percent(probe::kSeenGenerated), each(probe::kSeenGenerated), got[probe::kSeenGenerated].worst,
                 percent(probe::kSeenDropped), each(probe::kSeenGap), got[probe::kSeenGap].worst, each(probe::kSeenReal),
                 got[probe::kSeenReal].worst);
+        if (got[probe::kNpuCall].n > 0)
+            NVN_LOG("probe NPU (ms each): %.2f for the GPU to finish the picture (longest %.1f) + %.2f the call (longest %.1f), %.2f of it "
+                    "on the DSP; the Presenter waited %.2f for it (longest %.1f); %.0f%% begun as the frame ended, in %.2f ms of NvnSubmit (longest %.1f)\n",
+                    each(probe::kNpuArrive), got[probe::kNpuArrive].worst, each(probe::kNpuCall), got[probe::kNpuCall].worst, each(probe::kNpuDsp),
+                    each(probe::kNpuWait), got[probe::kNpuWait].worst, percent(probe::kNpuEarly),
+                    each(probe::kNpuPrepare), got[probe::kNpuPrepare].worst);
     }
     std::string who;
     {
@@ -14972,6 +14996,9 @@ void QueueMutex::lock() {
     m_.lock();
 }
 void vk_submit_drain() { g_submits.drain(); }
+void hold_submits(std::chrono::microseconds most) { g_submits.hold(most); }
+void let_submits_go() { g_submits.let_go(); }
+bool submits_held() { return g_submits.held(); }
 
 }  // namespace nvn
 
