@@ -1,0 +1,27 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Frame generation from the game's own motion, 1 (game_motion.cpp): the scene's movement to the last frame, in its pixels,
+// with its depth and the nearest depth around each pixel. The sky doesn't write its velocity: from the two cameras.
+#include "game_motion.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D velocity;
+layout(binding = 1) uniform sampler2D depth;
+layout(binding = 5, rgba16f) uniform writeonly image2D motion;  // xy: to where it was; z: depth (nearer: bigger); w: the nearest around
+
+void main() {
+    const ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(at, p.size))) return;
+    const float d = texelFetch(depth, at, 0).r;
+    vec2 v = texelFetch(velocity, at, 0).xy;
+    if (d <= 0.0) {
+        const vec2 uv = (vec2(at) + 0.5) / vec2(p.size);
+        const vec2 now = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+        const vec4 then = p.reproject * vec4(now, d, 1.0);
+        v = then.w > 0.0 ? then.xy / then.w - now : vec2(0.0);
+    }
+    if (any(isnan(v)) || any(isinf(v))) v = vec2(0.0);
+    float near = d;
+    for (int y = -1; y <= 1; y++)
+        for (int x = -1; x <= 1; x++) near = max(near, texelFetch(depth, clamp(at + ivec2(x, y), ivec2(0), p.size - 1), 0).r);
+    imageStore(motion, at, vec4(vec2(v.x, -v.y) * 0.5 * vec2(p.size), d, near));
+}

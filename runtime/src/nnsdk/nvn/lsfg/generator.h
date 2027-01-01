@@ -32,6 +32,9 @@ public:
     virtual void record_init(VkCommandBuffer cmd) = 0;
     virtual const Image& input(uint64_t n) const = 0;
     virtual const Image& output() const = 0;
+    // Which of the game's frames n is (executor.h's frame_number): for one that uses what the game drew (motion.h). Before
+    // record_shared of n.
+    virtual void set_frame(uint64_t, uint64_t) {}
     virtual void record_shared(VkCommandBuffer cmd, uint64_t n) const = 0;
     virtual void record_generate(VkCommandBuffer cmd, uint64_t n) const = 0;
     // Adaptive frame generation (more than one picture between a pair): where the next picture goes, from 0 (A) to 1

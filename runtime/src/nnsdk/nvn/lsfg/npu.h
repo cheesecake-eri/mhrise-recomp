@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 // The Snapdragon's Hexagon DSP (the "NPU") as the built-in frame generator's motion search (Settings → Frame generation →
-// Runs on, fg_npu): the app's end of dsp/fgflow.cpp, which does fg_down, fg_patch, fg_densify and fg_median. Through
+// Motion source, fg_npu): the app's end of dsp/fgflow.cpp, which does fg_down, fg_patch, fg_densify and fg_median. Through
 // the phone's own libcdsprpc.so (FastRPC), as an unsigned library: nothing is installed and no permission asked for; a phone
 // that has no such DSP or doesn't let apps use it says so in create(), and the GPU does it all as before.
 

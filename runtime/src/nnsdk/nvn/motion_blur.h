@@ -19,6 +19,9 @@ struct Scene {
 constexpr uint32_t kCameraBytes = 0x160;
 
 bool wanted();  // (mhr.ini, live)
+// This frame's clip space to the last one's, for what didn't move in the world (column major; camera as in Scene). false: no
+// camera there, or a cut.
+bool reprojection(const float* camera, float (&out)[16]);
 
 // Outside a render pass, with everything before it finished and visible. Leaves its writes visible to everything after.
 // It binds for compute. false if there was nothing to do or it can't run.

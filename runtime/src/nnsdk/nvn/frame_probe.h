@@ -54,6 +54,7 @@ enum Wait {
     kGenGpu,         // the GPU's time on it, without its scaling to the screen (one each)
     kGenMade,        // (counted) pictures generated, and the real frames without one, by why:
     kGenWarming, kGenHitch, kGenPace, kGenBusy, kGenNoImage,
+    kGenGame,        // (counted) of those made, from the game's own motion (game_motion.h)
     // What the screen showed (VK_GOOGLE_display_timing; one each)
     // The motion search on the NPU (lsfg/npu.h), by frame
     kNpuEarly,       // (counted) begun as the frame ended, before the frame limit

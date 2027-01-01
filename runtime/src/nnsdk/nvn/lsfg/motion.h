@@ -20,6 +20,8 @@
 //   frames); a pixel the same in both (the HUD, still scenery) keeps B's.
 // With the NPU (npu.h) steps 1 to 3 and the smaller levels are its work, the same but in fixed point: the GPU makes the finest
 // luma and copies it out, and the flows are copied in for the warp. On an Adreno 810 that leaves it about 4 of its 15 ms.
+// With the game's own motion (game_motion.h) none of it: only where that isn't there for a pair (a menu, a video, a loading
+// screen, a frame that never got to the presenter) this search, with the luma made then.
 // Shaders: shaders/fg_*.comp (tools/shaders.sh). A build whose spirv.h doesn't have them yet can't make one
 // (available() false): the presenter goes on with LSFG alone.
 
@@ -44,15 +46,17 @@ public:
     // For a picture of that size and format (the window's). false with the reason (and nothing made) if it fails.
     // flow: the quality, as LSFG's flow scale (0.25 Light, 0.5 Balanced, 1 Sharp)
     // npu_folder: with the motion search on the NPU, whose library is in that folder (false if it can't be); null: on the GPU
-    bool create(VkExtent2D extent, VkFormat format, float flow, std::string* why, const std::string* npu_folder = nullptr);
+    // game: from the game's own motion where it's there (then without the NPU)
+    bool create(VkExtent2D extent, VkFormat format, float flow, std::string* why, const std::string* npu_folder = nullptr, bool game = false);
     void destroy();
 
-    const char* name() const override { return npu_ ? "built-in (NPU)" : "built-in"; }
-    char kind() const override { return npu_ ? 'N' : 'b'; }
+    const char* name() const override { return npu_ ? "built-in (NPU)" : game_ ? "built-in (the game's motion)" : "built-in"; }
+    char kind() const override { return npu_ ? 'N' : game_ ? 'G' : 'b'; }
     bool initialized() const override { return initialized_; }
     void record_init(VkCommandBuffer cmd) override;
     const Image& input(uint64_t n) const override { return frames_[n % 2]; }
     const Image& output() const override { return output_; }
+    void set_frame(uint64_t n, uint64_t frame) override { game_frame_[n % 2] = frame; }
     void record_shared(VkCommandBuffer cmd, uint64_t n) const override;
     void record_generate(VkCommandBuffer cmd, uint64_t n) const override;
     bool outside() const override { return npu_ != nullptr; }
@@ -106,6 +110,12 @@ private:
     VkDescriptorPool pool_ = VK_NULL_HANDLE;
     VkDescriptorSet luma_set_[2]{}, down_set_[2][kLevels]{}, patch_set_[2][2][kLevels]{}, dense_set_[2][2][kLevels]{},
         warp_set_[2]{}, median_set_[2]{};
+    bool game_ = false;
+    uint64_t game_frame_[2] = {~0ull, ~0ull};  // by parity: the game's frame of that picture,
+    mutable bool luma_[2] = {};                // and whether its luma was made
+    mutable bool again_from_game_ = false;     // (the pair's first picture was: record_again's too)
+    bool from_game(VkCommandBuffer cmd, uint64_t n) const;
+    void record_luma(VkCommandBuffer cmd, uint64_t n) const;
     std::vector<Image*> all_;
     VkDeviceMemory memory_ = VK_NULL_HANDLE;
     VkDeviceSize bytes_ = 0;

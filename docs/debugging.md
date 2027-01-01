@@ -43,6 +43,11 @@ The frame goes to `/storage/emulated/0/NieR-volcados/`:
 | `fNNNN_rtK_cL…` | Layer L of an array target, such as the shadow cascades. |
 | `fNNNN_rtK.raw` | Raw texels after a 12-byte header (width, height, VkFormat): R11G11B10F and RGBA16F targets, the velocity among them. |
 
+With `capture_series = 1` in `mhr.ini` (live, not in the menu) a capture is five frames in a row instead, made without
+stopping the game between them and without motion blur, for working on frame generation: `sN_picture`, `sN_scene` (before
+the interface), `sN_velocity`, `sN_depth`, `sN_effects` (the mask of smoke, sparks…), all `.raw` as above, and
+`sN_camera.raw` (88 floats: the view-projection at 0, last frame's at 72, column major). No commands in the log then.
+
 In the log, that frame's commands start with `F `:
 
 - **`F draw prim … | rt[n] … | vp … | sc …`** for each draw: its targets, viewport and scissor.

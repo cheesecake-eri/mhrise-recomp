@@ -86,6 +86,7 @@ add_library(nnsdk SHARED
   src/nnsdk/nvn/window.cpp
   src/nnsdk/nvn/hud.cpp
   src/nnsdk/nvn/filters.cpp
+  src/nnsdk/nvn/game_motion.cpp
   src/nnsdk/nvn/motion_blur.cpp
   src/nnsdk/nvn/fsr.cpp
   src/nnsdk/os.cpp

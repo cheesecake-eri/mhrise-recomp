@@ -1049,7 +1049,7 @@ void show(nvn::Window& w, nvn::Texture* t, const nvn::PresentSource* source, uin
         std::chrono::steady_clock::now().time_since_epoch()).count());
     // LSFG 2x encendido: antes del real, el frame intermedio (lsfg/framegen.cpp).
     uint32_t generated_id = 0;
-    const int64_t generated_ns = lsfg::present_generated(w, t, &generated_id, source);
+    const int64_t generated_ns = lsfg::present_generated(w, t, &generated_id, source, frame);
     if (generated_ns)
         g_lsfg_pacer.queued_generated(generated_id, generated_ns,
                                       std::chrono::duration_cast<std::chrono::nanoseconds>(done_at.time_since_epoch()).count());

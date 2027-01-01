@@ -42,6 +42,7 @@
 #include "nnsdk/nvn/driver.h"
 #include "nnsdk/nvn/flags.h"
 #include "nnsdk/nvn/frame_probe.h"
+#include "nnsdk/nvn/game_motion.h"
 #include "nnsdk/nvn/fsr.h"
 #include "nnsdk/nvn/hud.h"
 #include "nnsdk/nvn/lsfg/chain.h"
@@ -102,7 +103,7 @@ struct Slot {
 class FrameGen {
 public:
     uint32_t swapchain_images(const VkSurfaceCapabilitiesKHR& caps);
-    void present(Window& w, Texture* t, const PresentSource* source);
+    void present(Window& w, Texture* t, const PresentSource* source, uint64_t frame);
     void prepare(Window& w, const PresentSource& source);
     void handed_over(bool given) {
         std::lock_guard lock(state_m_);
@@ -202,12 +203,14 @@ private:
     // again this session (LSFG 3.x instead)
     bool lsfg40_unusable_ = false;
     bool want_lsfg40() const { return !lsfg40_unusable_ && NVN_FLAG("lsfg_model_40") && !want_mako() && !want_builtin(); }
-    // The built-in one with its motion search on the NPU (<datos>/fg_npu, Settings → Frame generation → Runs on);
+    // The built-in one with its motion search on the NPU (<datos>/fg_npu, Settings → Frame generation → Motion source);
     // where that can't be, or once it failed, on the GPU until the switch is turned off and on again
     bool npu_unusable_ = false;
     bool want_npu() const { return !npu_unusable_ && NVN_FLAG("fg_npu"); }
-    // The generator wanted now, as its kind(): 'M' MAKO-FG, 'b' built-in ('N': with the NPU), '4' LSFG 4.0, 'L' Lossless Scaling's 3.x
-    char wanted_kind() const { return want_mako() ? 'M' : want_builtin() ? (want_npu() ? 'N' : 'b') : want_lsfg40() ? '4' : 'L'; }
+    // The built-in one from the game's own motion (<datos>/fg_vectors, the same setting), before the NPU
+    bool want_game() const { return NVN_FLAG("fg_vectors"); }
+    // The generator wanted now, as its kind(): 'M' MAKO-FG, 'b' built-in ('G': the game's motion; 'N': with the NPU), '4' LSFG 4.0, 'L' Lossless Scaling's 3.x
+    char wanted_kind() const { return want_mako() ? 'M' : want_builtin() ? (want_game() ? 'G' : want_npu() ? 'N' : 'b') : want_lsfg40() ? '4' : 'L'; }
 
     Generator* chain_ = nullptr;    // la que se usa
     Generator* retired_ = nullptr;  // apagada o reconstruida: se suelta cuando la GPU acaba sus envíos
@@ -409,12 +412,12 @@ void FrameGen::start_job(VkExtent2D extent, VkFormat format, float flow) {
     const bool mako = want_mako();
     const bool builtin = want_builtin() || mako;
     const bool lsfg40 = !builtin && want_lsfg40();
-    const bool npu = want_npu();
+    const bool game = want_game(), npu = want_npu() && !game;
     const bool need_compile40 = lsfg40 && !compiled40_;
     const bool need_compile = !compiled_ && !builtin && !lsfg40;
     state_ = State::Waiting;
     if (need_compile) NVN_LOG("lsfg: compilando los shaders en segundo plano (hasta entonces, sin generar)\n");
-    std::thread([this, extent, format, flow, builtin, mako, lsfg40, npu, need_compile40] {
+    std::thread([this, extent, format, flow, builtin, mako, lsfg40, game, npu, need_compile40] {
         pthread_setname_np(pthread_self(), "NvnLsfg");
         const Clock::time_point t0 = Clock::now();
         std::string why;
@@ -471,7 +474,7 @@ void FrameGen::start_job(VkExtent2D extent, VkFormat format, float flow) {
                 npu_failed = true;
                 reason.clear();
             }
-            if (made || own->create(extent, format, flow, &reason)) {
+            if (made || own->create(extent, format, flow, &reason, nullptr, game)) {
                 if (!builtin) NVN_LOG("lsfg: LSFG no va (%s): uso el generador propio\n", why.c_str());
                 chain = std::move(own);
                 fell_back = !builtin;
@@ -866,9 +869,10 @@ void FrameGen::prepare(Window& w, const PresentSource& source) {
     probe::add(probe::kNpuEarly, 0);
 }
 
-void FrameGen::present(Window& w, Texture* t, const PresentSource* source) {
+void FrameGen::present(Window& w, Texture* t, const PresentSource* source, uint64_t frame) {
     std::unique_lock state_lock(state_m_);
     const bool on = NVN_FLAG("lsfg");
+    game_motion::want(on && state_ != State::Failed && wanted_kind() == 'G');
     const Clock::time_point now = Clock::now();
     const double dt = last_ == Clock::time_point{} ? 0.0 : ms_between(last_, now);
     last_ = now;
@@ -1012,6 +1016,7 @@ void FrameGen::present(Window& w, Texture* t, const PresentSource* source) {
     Slot& s = slots_[index];
     const uint64_t n = warm_;
     const bool outside = chain_->outside();
+    chain_->set_frame(n, frame);
     wants_early_.store(outside && source, std::memory_order_relaxed);
     const bool prepared = outside && source && early_.index == index && early_.n == n && early_.held == source->held;
     early_ = {};
@@ -1239,9 +1244,9 @@ void handed_over(bool given) { g_framegen.handed_over(given); }
 void presented(VkFence done) { g_framegen.presented(done); }
 void wait_presented() { g_framegen.wait_presented(); }
 
-int64_t present_generated(Window& w, Texture* t, uint32_t* id, const PresentSource* source) {
+int64_t present_generated(Window& w, Texture* t, uint32_t* id, const PresentSource* source, uint64_t frame) {
     const uint64_t before = g_framegen.generated();
-    g_framegen.present(w, t, source);
+    g_framegen.present(w, t, source, frame);
     if (g_framegen.generated() == before) return 0;
     if (id) *id = g_framegen.last_id();
     return g_framegen.last_present_ns();

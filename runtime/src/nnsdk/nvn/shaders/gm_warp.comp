@@ -1,0 +1,62 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// Frame generation from the game's own motion, 4: the picture at time t. Each pixel's two places, in A and in B, averaged
+// where both show it; where something nearer is in front in one of them, the other alone. From the scenes before the
+// interface, so that it isn't dragged along; where B's finished picture isn't B's scene there is interface, kept as it is.
+#include "game_motion.glsl"
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D scene_a;
+layout(binding = 1) uniform sampler2D scene_b;
+layout(binding = 2) uniform sampler2D finished;  // B with its interface
+layout(binding = 3) uniform sampler2D motion_a;
+layout(binding = 4) uniform sampler2D motion_b;
+layout(binding = 5, rgba8) uniform writeonly image2D dst;
+layout(binding = 6, std430) readonly buffer Placed { uint placed[]; };
+
+vec3 encode(vec3 c) {  // the scene is linear, the finished picture sRGB
+    c = clamp(c, 0.0, 1.0);
+    return mix(1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, c * 12.92, lessThanEqual(c, vec3(0.0031308)));
+}
+
+vec3 take(sampler2D s, vec2 x) {  // x: picture pixels, centres on .5
+    const vec2 inv = 1.0 / vec2(textureSize(s, 0));
+    // Bilinear reads left what moves softer than the real frames around it, 30 times a second (the hunter most).
+    // Catmull-Rom from five bilinear reads (the corners, next to nothing, left out)
+    const vec2 tc = x - 0.5, f = fract(tc), c = floor(tc) + 0.5;
+    const vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    const vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f), w12 = w1 + w2;
+    const vec2 a = (c - 1.0) * inv, m = (c + w2 / w12) * inv, b = (c + 2.0) * inv;
+    const float l = w0.x * w12.y, r = w3.x * w12.y, u = w12.x * w0.y, d = w12.x * w3.y, o = w12.x * w12.y;
+    const vec3 sum = textureLod(s, m, 0.0).rgb * o + textureLod(s, vec2(a.x, m.y), 0.0).rgb * l + textureLod(s, vec2(b.x, m.y), 0.0).rgb * r +
+                     textureLod(s, vec2(m.x, a.y), 0.0).rgb * u + textureLod(s, vec2(m.x, b.y), 0.0).rgb * d;
+    return max(sum / (o + l + r + u + d), 0.0);
+}
+
+float most(vec3 v) { return max(v.r, max(v.g, v.b)); }
+
+void main() {
+    const ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(q, p.picture))) return;
+    const vec3 real = texelFetch(finished, q, 0).rgb;
+    if (most(abs(encode(texelFetch(scene_b, q, 0).rgb) - real)) > 3.5 / 255.0) {
+        imageStore(dst, q, vec4(real, 1.0));
+        return;
+    }
+    const vec2 x = vec2(q) + 0.5, scale = vec2(p.picture) / vec2(p.size);
+    const ivec2 at = min(ivec2(x / scale), p.size - 1);
+    const uint key = placed[at.y * p.size.x + at.x];
+    const vec3 m = key == 0u ? vec3(0.0) : texelFetch(motion_b, clamp(at - key_offset(key), ivec2(0), p.size - 1), 0).xyz;
+    const vec2 move = m.xy * scale, xa = x + move * p.t, xb = x - move * (1.0 - p.t);
+    const bool in_a = all(greaterThanEqual(xa, vec2(0.0))) && all(lessThan(xa, vec2(p.picture)));
+    const bool in_b = all(greaterThanEqual(xb, vec2(0.0))) && all(lessThan(xb, vec2(p.picture)));
+    bool a, b;
+    if (key == 0u || (key & kUnseen) != 0u) {  // (B doesn't see it)
+        a = in_a, b = !in_a;
+    } else {
+        const float limit = m.z * 1.1 + 1e-5;
+        a = in_a && texelFetch(motion_a, ivec2(xa / scale), 0).w <= limit;
+        b = !a || (in_b && texelFetch(motion_b, ivec2(xb / scale), 0).w <= limit);
+    }
+    const vec3 c = a && b ? mix(take(scene_a, xa), take(scene_b, xb), p.t) : a ? take(scene_a, xa) : take(scene_b, xb);
+    imageStore(dst, q, vec4(encode(c), 1.0));
+}

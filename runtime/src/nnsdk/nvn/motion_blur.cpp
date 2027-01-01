@@ -53,27 +53,6 @@ bool invert(const double (&m)[16], double (&out)[16]) {  // Gauss-Jordan (row or
     return true;
 }
 
-// last * inverse(now), column major as GLSL's. In double: the world's coordinates are in the hundreds of metres and what
-// is left is the movement of one frame. false: no camera there, or a cut (the middle of the picture, 10 m away, went
-// most of a screen in a frame).
-bool reprojection(const float* camera, float (&out)[16]) {
-    double now[16], last[16], inverse[16], m[16];
-    for (int i = 0; i < 16; i++) now[i] = camera[i], last[i] = camera[0x120 / 4 + i];
-    for (int i = 0; i < 16; i++)
-        if (!std::isfinite(now[i]) || !std::isfinite(last[i])) return false;
-    if (!invert(now, inverse)) return false;
-    for (int c = 0; c < 4; c++)
-        for (int r = 0; r < 4; r++) {
-            m[c * 4 + r] = 0;
-            for (int k = 0; k < 4; k++) m[c * 4 + r] += last[k * 4 + r] * inverse[c * 4 + k];
-        }
-    const double d = 0.01;  // (reversed depth, near plane at 0.1 m)
-    const double w = m[11] * d + m[15];
-    if (!(w > 0) || std::fabs(m[8] * d + m[12]) > 0.8 * w || std::fabs(m[9] * d + m[13]) > 0.8 * w) return false;
-    for (int i = 0; i < 16; i++) out[i] = static_cast<float>(m[i]);
-    return true;
-}
-
 class MotionBlur {
 public:
     bool run(VkCommandBuffer cmd, const Scene& s) {
@@ -308,6 +287,27 @@ MotionBlur g_motion_blur;
 }  // namespace
 
 bool wanted() { return NVN_FLAG("motion_blur"); }
+
+// last * inverse(now), column major as GLSL's. In double: the world's coordinates are in the hundreds of metres and what
+// is left is the movement of one frame. false: no camera there, or a cut (the middle of the picture, 10 m away, went
+// most of a screen in a frame).
+bool reprojection(const float* camera, float (&out)[16]) {
+    double now[16], last[16], inverse[16], m[16];
+    for (int i = 0; i < 16; i++) now[i] = camera[i], last[i] = camera[0x120 / 4 + i];
+    for (int i = 0; i < 16; i++)
+        if (!std::isfinite(now[i]) || !std::isfinite(last[i])) return false;
+    if (!invert(now, inverse)) return false;
+    for (int c = 0; c < 4; c++)
+        for (int r = 0; r < 4; r++) {
+            m[c * 4 + r] = 0;
+            for (int k = 0; k < 4; k++) m[c * 4 + r] += last[k * 4 + r] * inverse[c * 4 + k];
+        }
+    const double d = 0.01;  // (reversed depth, near plane at 0.1 m)
+    const double w = m[11] * d + m[15];
+    if (!(w > 0) || std::fabs(m[8] * d + m[12]) > 0.8 * w || std::fabs(m[9] * d + m[13]) > 0.8 * w) return false;
+    for (int i = 0; i < 16; i++) out[i] = static_cast<float>(m[i]);
+    return true;
+}
 
 bool run(VkCommandBuffer cmd, const Scene& scene) { return g_motion_blur.run(cmd, scene); }
 

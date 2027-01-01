@@ -34,8 +34,9 @@ int64_t spacing_ns();
 // Devuelve cuándo presentó el generado (steady_clock en ns, CLOCK_MONOTONIC), o 0 si no hubo; en *id, su presentID
 // de VK_GOOGLE_display_timing (impar).
 // source (commands.h: hold_present): the picture to read without executor_mutex(), and vk_queue_mutex() only around each
-// submit and present; nullptr: t, with both locks throughout.
-int64_t present_generated(Window& w, Texture* t, uint32_t* id = nullptr, const PresentSource* source = nullptr);
+// submit and present; nullptr: t, with both locks throughout. frame: which of the game's (commands.h: frame_number).
+int64_t present_generated(Window& w, Texture* t, uint32_t* id = nullptr, const PresentSource* source = nullptr,
+                          uint64_t frame = ~0ull);
 // Frame generation with work outside the GPU (the built-in generator's motion search on the NPU, npu.h): that can go on while
 // the Presenter is on the last frame and NvnSubmit sleeps for the frame limit. wants_early(): this is such a one. prepare(): on
 // NvnSubmit, as the frame ends, its picture to the GPU and then to the NPU; present_generated of the same source goes on from

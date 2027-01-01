@@ -5,6 +5,7 @@
 #include <cstring>
 
 #include "nnsdk/nvn/frame_probe.h"
+#include "nnsdk/nvn/game_motion.h"
 #include "nnsdk/nvn/nvn.h"
 #include "nnsdk/nvn/shaders/spirv.h"
 
@@ -82,8 +83,9 @@ void Motion::add(Image& image, VkExtent2D extent, VkFormat format, VkFormat view
     all_.push_back(&image);
 }
 
-bool Motion::create(VkExtent2D extent, VkFormat format, float flow, std::string* why, const std::string* npu_folder) {
+bool Motion::create(VkExtent2D extent, VkFormat format, float flow, std::string* why, const std::string* npu_folder, bool game) {
     destroy();
+    game_ = game && !npu_folder;
     if (!available()) {
         *why = "this build has no shaders for it (tools/shaders.sh)";
         return false;
@@ -479,8 +481,21 @@ void Motion::dispatch(VkCommandBuffer cmd, Pass pass, VkDescriptorSet set, VkExt
     else vkCmdDispatch(cmd, (size.width + 7) / 8, (size.height + 7) / 8, 1);
 }
 
+// The picture from what the game drew, at the time set. false: it isn't there for this pair
+bool Motion::from_game(VkCommandBuffer cmd, uint64_t n) const {
+    return game_ && game_motion::generate(cmd, game_frame_[(n + 1) % 2], game_frame_[n % 2], frames_[n % 2].view, output_.view, extent_,
+                                          time_);
+}
+
 void Motion::record_shared(VkCommandBuffer cmd, uint64_t n) const {
     const int p = static_cast<int>(n % 2);
+    luma_[p] = false;
+    if (!game_ || !game_motion::has(game_frame_[(n + 1) % 2], game_frame_[p], extent_)) record_luma(cmd, n);
+}
+
+void Motion::record_luma(VkCommandBuffer cmd, uint64_t n) const {
+    const int p = static_cast<int>(n % 2);
+    luma_[p] = true;
     dispatch(cmd, kLuma, luma_set_[p], lum_[p][0].extent, extent_, 0, static_cast<int>(finest_));
     if (npu_) {  // out to the CPU
         VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -518,6 +533,13 @@ void Motion::record_generate(VkCommandBuffer cmd, uint64_t n) const {
         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &b, 0, nullptr, 0, nullptr);
         return record_again(cmd, n);
     }
+    again_from_game_ = from_game(cmd, n);
+    if (again_from_game_) {
+        probe::add(probe::kGenGame, 0);
+        return;
+    }
+    for (uint64_t k : {n + 1, n})  // (the game's motion was there for the pair before, or until just now)
+        if (!luma_[k % 2]) record_luma(cmd, k);
     auto packed = [](VkExtent2D e) { return static_cast<int>(e.width | (e.height << 16)); };
     compute_barrier(cmd);  // (this frame's levels, from record_shared)
     // Light (the lowest quality, for weak GPUs): fewer search steps and bilinear samples in the warp, roughly a third
@@ -541,6 +563,7 @@ void Motion::record_generate(VkCommandBuffer cmd, uint64_t n) const {
 
 // Another picture between the same pair (adaptive frame generation): the flows are there already, only the warp
 void Motion::record_again(VkCommandBuffer cmd, uint64_t n) const {
+    if (!npu_ && again_from_game_ && from_game(cmd, n)) return;
     dispatch(cmd, kWarp, warp_set_[n % 2], extent_, smooth_[0].extent, finest_ >= 4 ? 0 : 1, static_cast<int>(finest_));
 }
 
