@@ -41,6 +41,23 @@ private:
     std::atomic<bool> value_{false};
 };
 
+// A live number: a line "name = 500" in mhr.ini, 0 when it isn't there. Read by the same thread as the switches, so
+// get() is an atomic load. Make it static, like NVN_FLAG's: it's never taken off the list.
+class LiveNumber {
+public:
+    explicit LiveNumber(const char* name);
+    float get() const { return value_.load(std::memory_order_relaxed); }
+    const char* name() const { return name_; }
+    // From the switches' thread.
+    void set(float v) {
+        if (v != value_.exchange(v, std::memory_order_relaxed)) NVN_LOG("setting %s: %g\n", name_, v);
+    }
+
+private:
+    const char* name_;
+    std::atomic<float> value_{0.0f};
+};
+
 // Los interruptores creados y el hilo que los mira. Nunca se destruye: el hilo sigue hasta que muere el proceso.
 class LiveFlags {
 public:
@@ -51,14 +68,21 @@ public:
     void add(LiveFlag* flag) {
         std::lock_guard lock(mutex_);
         flags_.push_back(flag);
-        if (!started_) {
-            started_ = true;
-            std::thread([this] { run(); }).detach();
-        }
+        start();
+    }
+    void add(LiveNumber* number) {
+        std::lock_guard lock(mutex_);
+        numbers_.push_back(number);
+        start();
     }
 
 private:
     LiveFlags() = default;
+    void start() {  // (with mutex_ held)
+        if (started_) return;
+        started_ = true;
+        std::thread([this] { run(); }).detach();
+    }
     void run() {
 #if defined(__ANDROID__) || defined(__linux__)
         pthread_setname_np(pthread_self(), "Interruptores");
@@ -67,6 +91,7 @@ private:
         const std::string data = env ? env : ".";
         std::unordered_set<std::string> present;
         std::vector<LiveFlag*> flags;
+        std::vector<LiveNumber*> numbers;
         ::nnsdk::ini::Values values;
         long long stamp = -1;
         for (;;) {
@@ -83,13 +108,16 @@ private:
             {
                 std::lock_guard lock(mutex_);
                 flags = flags_;
+                numbers = numbers_;
             }
             for (LiveFlag* f : flags) f->set(::nnsdk::ini::on(values, f->name(), present.count(f->name()) != 0));
+            for (LiveNumber* n : numbers) n->set(::nnsdk::ini::number(values, n->name()));
         }
     }
 
     std::mutex mutex_;
     std::vector<LiveFlag*> flags_;
+    std::vector<LiveNumber*> numbers_;
     bool started_ = false;
 };
 
@@ -97,6 +125,13 @@ inline LiveFlag::LiveFlag(const char* name) : name_(name) {
     const bool v = ::nnsdk::ini::on(name_);
     value_.store(v, std::memory_order_relaxed);
     NVN_LOG("switch %s: %s\n", name_, v ? "on" : "off");
+    LiveFlags::instance().add(this);
+}
+
+inline LiveNumber::LiveNumber(const char* name) : name_(name) {
+    const float v = ::nnsdk::ini::number(name_);
+    value_.store(v, std::memory_order_relaxed);
+    if (v != 0.0f) NVN_LOG("setting %s: %g\n", name_, v);
     LiveFlags::instance().add(this);
 }
 

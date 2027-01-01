@@ -76,11 +76,12 @@ inline bool on(const char* name) {
 }
 
 // A number from the file (0 when it isn't there or isn't a number).
-inline float number(const char* name) {
-    const Values values = read();
+inline float number(const Values& values, const std::string& name) {
     const auto it = values.find(name);
     return it != values.end() ? strtof(it->second.c_str(), nullptr) : 0.0f;
 }
+
+inline float number(const char* name) { return number(read(), name); }
 
 // Sets name = value in the file, keeping its other lines (an empty value removes the line), and drops the old-style
 // empty file of that name so it can't disagree.
