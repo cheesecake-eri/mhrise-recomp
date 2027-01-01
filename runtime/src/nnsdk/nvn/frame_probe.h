@@ -35,9 +35,30 @@ enum Wait {
     kShowImage,      // an image of the swapchain
     kShowLock,       // for the executor's lock
     kShowRecord,     // recording and submitting the scaling to the screen
-    kShowQueue,      // vkQueuePresentKHR
+    kShowGenerated,  // the GPU's generated picture, before presenting the real one (framegen.h: wait_presented)
+    kShowQueue,      // vkQueuePresentKHR, the queue's lock included
+    kShowQueueLock,  // (in it) the lock
     kShowToQueue,    // from NvnSubmit being done with the frame to its present on the GPU's queue
     kShowDirect,     // (counted) presents without the executor's lock
+    // Frame generation, before the real picture (lsfg/framegen.cpp; not in kShow)
+    kGen,            // whole
+    kGenDirect,      // (counted) without the executor's lock
+    kGenLock,        // for the executor's lock
+    kGenQueueLock,   // for the queue's (the submissions given before, on the queue)
+    kGenFence,       // the GPU's generation of three frames ago
+    kGenImage,       // an image of the swapchain
+    kGenRecord,      // recording it
+    kGenSubmit,      // vkQueueSubmit
+    kGenBefore,      // the GPU's picture presented before (framegen.h: wait_presented)
+    kGenPresent,     // vkQueuePresentKHR
+    kGenGpu,         // the GPU's time on it, without its scaling to the screen (one each)
+    kGenMade,        // (counted) pictures generated, and the real frames without one, by why:
+    kGenWarming, kGenHitch, kGenPace, kGenBusy, kGenNoImage,
+    // What the screen showed (VK_GOOGLE_display_timing; one each)
+    kSeenGenerated,  // a generated picture, after its present
+    kSeenGap,        // the real one, after the generated one before it
+    kSeenReal,       // the real one, after NvnSubmit was done with its frame
+    kSeenDropped,    // (counted) generated pictures that were never on screen
     // The game's threads
     kGamePresent,    // two frames queued already
     kGameSyncReplay, // a sync of a submission the executor hasn't replayed

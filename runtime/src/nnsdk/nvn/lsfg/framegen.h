@@ -12,6 +12,7 @@
 
 namespace nvn {
 
+struct PresentSource;
 struct Texture;
 struct Window;
 
@@ -32,7 +33,15 @@ int64_t reserved_ns();
 int64_t spacing_ns();
 // Devuelve cuándo presentó el generado (steady_clock en ns, CLOCK_MONOTONIC), o 0 si no hubo; en *id, su presentID
 // de VK_GOOGLE_display_timing (impar).
-int64_t present_generated(Window& w, Texture* t, uint32_t* id = nullptr);
+// source (commands.h: hold_present): the picture to read without executor_mutex(), and vk_queue_mutex() only around each
+// submit and present; nullptr: t, with both locks throughout.
+int64_t present_generated(Window& w, Texture* t, uint32_t* id = nullptr, const PresentSource* source = nullptr);
+// Android's vkQueuePresentKHR waits for the GPU to be done with the picture presented before (queueBuffer, for the fence of
+// the last buffer), and with two a frame it's seldom done: with the queue's lock taken, none of the game's submissions
+// would get through meanwhile. So, without that lock, before each present: wait_presented() waits for it (100 ms at most).
+// presented: the fence of the real picture just presented (null: none to wait for). All on the presenting thread.
+void presented(VkFence done);
+void wait_presented();
 
 }  // namespace lsfg
 }  // namespace nvn

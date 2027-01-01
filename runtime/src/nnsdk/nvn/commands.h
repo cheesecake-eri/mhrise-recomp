@@ -316,6 +316,8 @@ bool blit_to_swapchain(Texture& texture, const VkRect2D& crop, VkImage swapchain
 // picture. hold_present (on NvnSubmit, as the frame ends) says what to read, and what it names isn't destroyed until
 // release_present, once the present is on the queue; one at a time, in order. false: the present takes the lock as before.
 struct PresentSource {
+    VkImage image = VK_NULL_HANDLE;  // (frame generation copies it)
+    VkFormat format = VK_FORMAT_UNDEFINED;
     VkImageView view = VK_NULL_HANDLE;
     VkExtent2D size{}, viewport{};  // the texture's, and the part from its corner that's shown
     uint64_t held = 0;

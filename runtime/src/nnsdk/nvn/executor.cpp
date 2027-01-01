@@ -12954,6 +12954,8 @@ bool Executor::hold_present(Texture& t, const VkRect2D& crop, VkFormat format, V
     const int32_t y1 = crop.extent.height ? std::min<int32_t>(static_cast<int32_t>(crop.extent.height), t.desc.height) : t.desc.height;
     out->view = view(t, TextureViewDesc{}, false);
     if (!out->view) return false;
+    out->image = t.image;
+    out->format = t.vk_format;
     out->size = {static_cast<uint32_t>(t.desc.width), static_cast<uint32_t>(t.desc.height)};
     out->viewport = {static_cast<uint32_t>(x1), static_cast<uint32_t>(y1)};
     g_output_aspect.store(static_cast<float>(t.desc.width) / static_cast<float>(t.desc.height), std::memory_order_relaxed);
@@ -14001,8 +14003,27 @@ void Executor::report_probe(double frames, double timed) {
             ms(probe::kPresenterBusy), ms(probe::kPace), ms(probe::kFrameLock), ms(probe::kFrameEnd), ms(probe::kIdleFirst),
             ms(probe::kIdleNext), got[probe::kIdleNext].n, got[probe::kIdleFirst].worst, got[probe::kIdleNext].worst);
     NVN_LOG("probe Presenter (ms/frame): %.2f = for the GPU's old present %.2f + for a screen image %.2f + for the lock %.2f (longest "
-            "%.1f) + recording %.2f + presenting %.2f\n", ms(probe::kShow), ms(probe::kShowFence), ms(probe::kShowImage),
-            ms(probe::kShowLock), got[probe::kShowLock].worst, ms(probe::kShowRecord), ms(probe::kShowQueue));
+            "%.1f) + recording %.2f + for the GPU's generated picture %.2f + presenting %.2f (of it, for the queue's lock %.2f)\n", ms(probe::kShow), ms(probe::kShowFence),
+            ms(probe::kShowImage), ms(probe::kShowLock), got[probe::kShowLock].worst, ms(probe::kShowRecord), ms(probe::kShowGenerated), ms(probe::kShowQueue),
+            ms(probe::kShowQueueLock));
+    if (got[probe::kGen].n > 0) {
+        const auto each = [&](probe::Wait w) { return got[w].n > 0 ? got[w].ms / got[w].n : 0.0; };
+        const auto percent = [&](probe::Wait w) { return 100.0 * got[w].n; };
+        NVN_LOG("probe frame generation (ms/frame): %.2f = for the executor's lock %.2f (longest %.1f) + for the queue's %.2f (longest %.1f) "
+                "+ for the GPU's old one %.2f + for a screen image %.2f (longest %.1f) + recording %.2f + submitting %.2f + for the GPU's "
+                "picture before it %.2f + presenting %.2f; %.0f%% of them without the executor's lock%s\n", ms(probe::kGen), ms(probe::kGenLock), got[probe::kGenLock].worst,
+                ms(probe::kGenQueueLock), got[probe::kGenQueueLock].worst, ms(probe::kGenFence), ms(probe::kGenImage),
+                got[probe::kGenImage].worst, ms(probe::kGenRecord), ms(probe::kGenSubmit), ms(probe::kGenBefore), ms(probe::kGenPresent), percent(probe::kGenDirect),
+                NVN_FLAG("no_direct_framegen") ? " (no_direct_framegen)" : "");
+        NVN_LOG("probe generated pictures (per 100 real frames): %.0f made (%.2f ms of GPU each, longest %.2f); none for %.0f warming up, "
+                "%.0f after a hitch, %.0f pace, %.0f GPU busy, %.0f no screen image. On screen: %.0f timed, %.1f ms after their present "
+                "(longest %.1f), %.0f never seen; the real one %.1f ms after the generated one (longest %.1f) and %.1f ms after its frame was "
+                "done with (longest %.1f)\n", percent(probe::kGenMade), each(probe::kGenGpu), got[probe::kGenGpu].worst,
+                percent(probe::kGenWarming), percent(probe::kGenHitch), percent(probe::kGenPace), percent(probe::kGenBusy),
+                percent(probe::kGenNoImage), percent(probe::kSeenGenerated), each(probe::kSeenGenerated), got[probe::kSeenGenerated].worst,
+                percent(probe::kSeenDropped), each(probe::kSeenGap), got[probe::kSeenGap].worst, each(probe::kSeenReal),
+                got[probe::kSeenReal].worst);
+    }
     std::string who;
     {
         std::lock_guard lock(probe::g_waiters_mutex);

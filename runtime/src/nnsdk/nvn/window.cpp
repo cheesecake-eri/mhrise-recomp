@@ -382,27 +382,36 @@ public:
         }
         return std::max<int64_t>(latency_ns_ - 1000000, 2000000);
     }
-    void queued_generated(uint32_t id, int64_t ns) { sent_[id % kRing] = {id, ns}; }
+    // done_ns: when NvnSubmit was done with the frame of the real picture behind it (frame_probe.h)
+    void queued_generated(uint32_t id, int64_t ns, int64_t done_ns) { sent_[id % kRing] = {id, ns, done_ns, 0}; }
 
 private:
     static constexpr uint32_t kRing = 64;
     struct Sent {
         uint32_t id = 0;
-        int64_t ns = 0;
+        int64_t ns = 0, done_ns = 0, seen_ns = 0;
     };
     void note(const VkPastPresentationTimingGOOGLE& t) {
         if (!(t.presentID & 1)) {  // un real: ¿se vio el generado de delante?
             const uint32_t g = t.presentID - 1;
+            if (const Sent& s = sent_[g % kRing]; s.id == g && t.actualPresentTime) {
+                const int64_t at = static_cast<int64_t>(t.actualPresentTime);
+                if (at > s.done_ns) nvn::probe::add(nvn::probe::kSeenReal, static_cast<uint64_t>(at - s.done_ns));
+                if (s.seen_ns && at > s.seen_ns) nvn::probe::add(nvn::probe::kSeenGap, static_cast<uint64_t>(at - s.seen_ns));
+            }
             if (g > last_seen_g_ && g > 1) {
+                nvn::probe::add(nvn::probe::kSeenDropped, 0);
                 latency_ns_ = std::min<int64_t>(latency_ns_ + 4000000, 45000000);  // no salió: más margen
                 if (dropped_++ < 5) NVN_LOG("lsfg: el generado %u no se vio; margen %.1f ms\n", g, latency_ns_ / 1e6);
             }
             return;
         }
-        const Sent& s = sent_[t.presentID % kRing];
+        Sent& s = sent_[t.presentID % kRing];
         if (s.id != t.presentID || !t.actualPresentTime) return;
         last_seen_g_ = t.presentID;
+        s.seen_ns = static_cast<int64_t>(t.actualPresentTime);
         const int64_t l = static_cast<int64_t>(t.actualPresentTime) - s.ns;
+        if (l > 0) nvn::probe::add(nvn::probe::kSeenGenerated, static_cast<uint64_t>(l));
         if (l > 0 && l < 100000000) latency_ns_ += (l - latency_ns_) / 8;  // media móvil
     }
     PFN_vkGetPastPresentationTimingGOOGLE get_past_ = nullptr;
@@ -1038,8 +1047,10 @@ void show(nvn::Window& w, nvn::Texture* t, const nvn::PresentSource* source, uin
         std::chrono::steady_clock::now().time_since_epoch()).count());
     // LSFG 2x encendido: antes del real, el frame intermedio (lsfg/framegen.cpp).
     uint32_t generated_id = 0;
-    const int64_t generated_ns = lsfg::present_generated(w, t, &generated_id);
-    if (generated_ns) g_lsfg_pacer.queued_generated(generated_id, generated_ns);
+    const int64_t generated_ns = lsfg::present_generated(w, t, &generated_id, source);
+    if (generated_ns)
+        g_lsfg_pacer.queued_generated(generated_id, generated_ns,
+                                      std::chrono::duration_cast<std::chrono::nanoseconds>(done_at.time_since_epoch()).count());
     PresentSlot& slot = g_presenter.slots[g_presenter.next];
     g_presenter.next = (g_presenter.next + 1) % kPresentSlots;
 
@@ -1173,12 +1184,20 @@ void show(nvn::Window& w, nvn::Texture* t, const nvn::PresentSource* source, uin
         times.pTimes = &when;
         pi.pNext = &times;
     }
+    if (source && generated_ns) {
+        probe::Timer timer(probe::kShowGenerated);
+        lsfg::wait_presented();
+    }
     {
         probe::Timer timer(probe::kShowQueue);
-        vk_queue_mutex().lock_now();  // (after its own submit, above: slot.rendered)
+        {
+            probe::Timer lock_timer(probe::kShowQueueLock);
+            vk_queue_mutex().lock_now();  // (after its own submit, above: slot.rendered)
+        }
         std::lock_guard queue_lock(vk_queue_mutex(), std::adopt_lock);
         vkQueuePresentKHR(c->queue, &pi);
     }
+    lsfg::presented(source ? slot.done : VK_NULL_HANDLE);
     w.presented++;
     if (w.presented == 60) nvn::driver::works();  // (un driver del usuario que ya ha dibujado: se queda elegido)
 }
@@ -1310,10 +1329,11 @@ void nvn::present(Window& w, int index) {
         return;
     }
     if (NVN_FLAG("async_present")) {
-        // Without the executor's lock when it can (hold_present; <data>/no_direct_present, live: with it, as before). Frame
-        // generation and the flash detector read the texture themselves: with it.
+        // Without the executor's lock when it can (hold_present; <data>/no_direct_present, live: with it, as before), frame
+        // generation included (<data>/no_direct_framegen, live: with it). The flash detector reads the texture itself: with it.
         PresentSource source;
-        const bool direct = t && !NVN_FLAG("no_direct_present") && !NVN_FLAG("lsfg") && !NVN_FLAG("capture_flash") &&
+        const bool direct = t && !NVN_FLAG("no_direct_present") && !(NVN_FLAG("lsfg") && NVN_FLAG("no_direct_framegen")) &&
+                            !NVN_FLAG("capture_flash") &&
                             hold_present(*t, w.crop, w.format, w.extent, &source);
         g_presenter_thread.post(w, t, direct ? &source : nullptr, frame_number());
     } else {

@@ -4,7 +4,8 @@
 // LSFG 2x en el presentador: nuestra versión de frame_gen.cpp y frame_gen_pacer.cpp de Eden (la copia del frame
 // a un anillo de 2 entradas, el calentamiento, el apagado por carga con reintentos 5/15/30/60 s).
 //
-// Por frame real N, con LSFG encendido y listo (todo en el hilo que presenta, bajo vk_queue_mutex()):
+// Por frame real N, con LSFG encendido y listo (todo en el hilo que presenta, con g_present_mutex de window.cpp; los otros
+// locks, en present_generated, framegen.h):
 //   1. un envío propio: copia exacta de la textura de la ventana a input(N), las pasadas compartidas de N y,
 //      con la historia ya llena, las de generación: G(N-1, N) en la imagen de salida de la cadena (1280x720);
 //   2. si hay G: blit de la salida a una imagen del swapchain y vkQueuePresentKHR;
@@ -38,6 +39,7 @@
 #include "nnsdk/nvn/filters.h"
 #include "nnsdk/nvn/commands.h"
 #include "nnsdk/nvn/flags.h"
+#include "nnsdk/nvn/frame_probe.h"
 #include "nnsdk/nvn/fsr.h"
 #include "nnsdk/nvn/hud.h"
 #include "nnsdk/nvn/lsfg/chain.h"
@@ -92,7 +94,12 @@ struct Slot {
 class FrameGen {
 public:
     uint32_t swapchain_images(const VkSurfaceCapabilitiesKHR& caps);
-    void present(Window& w, Texture* t);
+    void present(Window& w, Texture* t, const PresentSource* source);
+    void presented(VkFence done) { last_done_ = done; }
+    void wait_presented() {
+        if (last_done_) vkWaitForFences(vk()->device, 1, &last_done_, VK_TRUE, 100'000'000);
+        last_done_ = VK_NULL_HANDLE;
+    }
     uint64_t generated() const { return total_generated_; }  // desde el arranque (las estadísticas se reinician)
     // Lo que le cuesta a la GPU un frame generado (media móvil, ns) mientras LSFG está encendido; 0 apagado.
     int64_t reserved_ns() const {
@@ -118,10 +125,15 @@ private:
     bool compile(std::string* why, bool* missing);
     bool compile40(std::string* why, bool* missing);
     void log_stats(Clock::time_point now);
-    bool record_lsfg(int index, const Texture& t, const VkRect2D& crop, uint64_t n, bool generate);
+    bool record_lsfg(int index, VkImage picture, const VkRect2D& crop, uint64_t n, bool generate);
     bool record_blit(VkCommandBuffer blit, const Window& w, uint32_t image);
     int64_t refresh_ns(const Window& w);
     void present_extras(Window& w, Slot& s, uint64_t n, int m, int64_t first_ns);
+    VkResult submit(uint32_t n, const VkSubmitInfo* infos, VkFence fence, bool present);
+    VkResult queue_present(const VkPresentInfoKHR& info);
+    VkFence last_done_ = VK_NULL_HANDLE;  // of the last picture presented, generated or real (wait_presented)
+    std::unique_lock<QueueMutex> queue_lock_;  // (direct_) from a submit to its present
+    bool direct_ = false;  // this present: without the executor's lock, and the queue's only around each call
     int multiplier_ = 2, wanted_ = 2, wanted_frames_ = 0;  // pictures per real frame, the real one included
     float chain_time_ = 0.5f;
     int64_t spacing_ns_ = 16666667, refresh_ns_ = 0;
@@ -275,6 +287,7 @@ void FrameGen::collect(int index) {
             gpu_sum_ += gpu;
             gpu_max_ = std::max(gpu_max_, gpu);
             gpu_n_++;
+            probe::add(probe::kGenGpu, static_cast<uint64_t>(gpu * 1e6));
             const int64_t ns = static_cast<int64_t>(gpu * 1e6), old = cost_ns_.load(std::memory_order_relaxed);
             cost_ns_.store(old ? old + (ns - old) / 8 : ns, std::memory_order_relaxed);  // media móvil
         }
@@ -571,7 +584,39 @@ void FrameGen::log_stats(Clock::time_point now) {
     gpu_n_ = 0;
 }
 
-bool FrameGen::record_lsfg(int index, const Texture& t, const VkRect2D& crop, uint64_t n, bool generate) {
+// The queue's lock is the caller's already, unless direct_: then only for the calls themselves, so that NvnSubmit's
+// submissions don't wait while this thread waits for the GPU or for a screen image. submit: behind the game's frame (lock()
+// waits for what was given to the submit thread before); with a present to follow and nothing to wait for before it, the
+// lock is kept for that: Turnip's vkQueuePresentKHR gives the screen the fence of the last submission on the queue, whose
+// ever it is, and with one of the next frame's in between the picture would wait for that one too.
+VkResult FrameGen::submit(uint32_t n, const VkSubmitInfo* infos, VkFence fence, bool present) {
+    if (direct_) {
+        probe::Timer timer(probe::kGenQueueLock);
+        queue_lock_ = std::unique_lock(vk_queue_mutex());
+    }
+    probe::Timer timer(probe::kGenSubmit);
+    const VkResult r = vkQueueSubmit(vk()->queue, n, infos, fence);
+    if (direct_ && (r != VK_SUCCESS || !present || (last_done_ && vkGetFenceStatus(vk()->device, last_done_) != VK_SUCCESS)))
+        queue_lock_.unlock();
+    return r;
+}
+VkResult FrameGen::queue_present(const VkPresentInfoKHR& info) {
+    if (direct_ && !queue_lock_.owns_lock()) {
+        {
+            probe::Timer timer(probe::kGenBefore);
+            wait_presented();
+        }
+        probe::Timer timer(probe::kGenQueueLock);
+        vk_queue_mutex().lock_now();
+        queue_lock_ = std::unique_lock(vk_queue_mutex(), std::adopt_lock);
+    }
+    probe::Timer timer(probe::kGenPresent);
+    const VkResult r = vkQueuePresentKHR(vk()->queue, &info);
+    if (direct_) queue_lock_.unlock();
+    return r;
+}
+
+bool FrameGen::record_lsfg(int index, VkImage picture, const VkRect2D& crop, uint64_t n, bool generate) {
     Slot& s = slots_[index];
     VkCommandBuffer cmd = s.cmd;
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -602,7 +647,7 @@ bool FrameGen::record_lsfg(int index, const Texture& t, const VkRect2D& crop, ui
         region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
         region.srcOffset = {crop.offset.x, crop.offset.y, 0};
         region.extent = {in.extent.width, in.extent.height, 1};
-        vkCmdCopyImage(cmd, t.image, VK_IMAGE_LAYOUT_GENERAL, in.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+        vkCmdCopyImage(cmd, picture, VK_IMAGE_LAYOUT_GENERAL, in.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
     } else {  // lsfg_medium: la cadena es más pequeña que el recorte
         VkImageBlit region{};
         region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
@@ -610,7 +655,7 @@ bool FrameGen::record_lsfg(int index, const Texture& t, const VkRect2D& crop, ui
         region.srcOffsets[1] = {crop.offset.x + static_cast<int32_t>(crop.extent.width),
                                 crop.offset.y + static_cast<int32_t>(crop.extent.height), 1};
         region.dstOffsets[1] = {static_cast<int32_t>(in.extent.width), static_cast<int32_t>(in.extent.height), 1};
-        vkCmdBlitImage(cmd, t.image, VK_IMAGE_LAYOUT_GENERAL, in.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region, VK_FILTER_LINEAR);
+        vkCmdBlitImage(cmd, picture, VK_IMAGE_LAYOUT_GENERAL, in.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region, VK_FILTER_LINEAR);
     }
     {
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -659,9 +704,15 @@ bool FrameGen::record_blit(VkCommandBuffer blit, const Window& w, uint32_t image
     // The picture filter, as on the real frames (filters.h)
     VkImage src = out.image;
     VkImageView src_view = out.view;
-    filters::apply_generated(blit, out.view, out.view_format ? out.view_format : out.format, out.extent, src, src_view);
+    // (direct_: SGSR as the real frame takes it, which needs no lock. Anything else, a setting changed since: with both)
+    const bool sgsr = direct_ && !filters::chosen() &&
+                      fsr::record_direct(blit, src_view, out.extent, out.extent, w.images[image], w.format, rect, at, w.extent);
+    std::unique_lock executor_lock(executor_mutex(), std::defer_lock);
+    std::unique_lock queue_lock(vk_queue_mutex(), std::defer_lock);
+    if (direct_ && !sgsr) executor_lock.lock(), queue_lock.lock();
+    if (!sgsr) filters::apply_generated(blit, out.view, out.view_format ? out.view_format : out.format, out.extent, src, src_view);
     // (FSR fills the whole swapchain image, the black around the picture included; the blit needs the clear)
-    if (!fsr::record(blit, src_view, out.extent, out.extent, w.images[image], w.format, rect, at, w.extent)) {
+    if (!sgsr && !fsr::record(blit, src_view, out.extent, out.extent, w.images[image], w.format, rect, at, w.extent)) {
         if (rect.width != w.extent.width || rect.height != w.extent.height) {
             const VkClearColorValue black{};
             const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
@@ -687,7 +738,7 @@ bool FrameGen::record_blit(VkCommandBuffer blit, const Window& w, uint32_t image
     return true;
 }
 
-void FrameGen::present(Window& w, Texture* t) {
+void FrameGen::present(Window& w, Texture* t, const PresentSource* source) {
     const bool on = NVN_FLAG("lsfg");
     const Clock::time_point now = Clock::now();
     const double dt = last_ == Clock::time_point{} ? 0.0 : ms_between(last_, now);
@@ -697,8 +748,21 @@ void FrameGen::present(Window& w, Texture* t) {
     if (!c || !w.swapchain) return;
     // Primero el del ejecutor (lee t->image, que el juego puede rehacer) y luego el de la cola: el mismo orden que
     // el resto (ejecutor -> cola), sin cruces.
-    std::lock_guard executor_lock(executor_mutex());
-    std::lock_guard lock(vk_queue_mutex());
+    // With source neither: the picture is held until the real one is on the queue too, everything else here is this
+    // thread's, and submit() and queue_present() take the queue's lock for their call.
+    probe::Timer whole(probe::kGen);
+    direct_ = source != nullptr;
+    std::unique_lock executor_lock(executor_mutex(), std::defer_lock);
+    std::unique_lock lock(vk_queue_mutex(), std::defer_lock);
+    if (direct_) {
+        probe::add(probe::kGenDirect, 0);
+    } else {
+        probe::Timer timer(probe::kGenLock);
+        executor_lock.lock();
+        timer.stop();
+        probe::Timer queue_timer(probe::kGenQueueLock);
+        lock.lock();
+    }
     poll_slots();
     poll_job();
     reap(false);
@@ -726,23 +790,29 @@ void FrameGen::present(Window& w, Texture* t) {
 
     // La cadena es para la textura de la ventana de ahora y el flujo pedido; si cambia, se monta otra en el hilo
     // de fondo (la primera vez, con los pipelines) y hasta entonces se presenta como siempre.
-    if (!t || !t->image || t->vk_format == VK_FORMAT_UNDEFINED || t->desc.width <= 0 || t->desc.height <= 0) {
+    const VkImage picture = source ? source->image : t ? t->image : VK_NULL_HANDLE;
+    const VkFormat picture_format = source ? source->format : t ? t->vk_format : VK_FORMAT_UNDEFINED;
+    if (!picture || picture_format == VK_FORMAT_UNDEFINED || (!source && (t->desc.width <= 0 || t->desc.height <= 0))) {
         warm_ = 0;
         return;
     }
     // The part of the texture that's shown (the window's crop; none: all of it), within the texture
     VkRect2D crop{};
-    crop.offset.x = std::clamp(w.crop.offset.x, 0, t->desc.width - 1);
-    crop.offset.y = std::clamp(w.crop.offset.y, 0, t->desc.height - 1);
-    crop.extent.width = w.crop.extent.width ? std::min<uint32_t>(w.crop.extent.width, t->desc.width - crop.offset.x)
-                                            : static_cast<uint32_t>(t->desc.width - crop.offset.x);
-    crop.extent.height = w.crop.extent.height ? std::min<uint32_t>(w.crop.extent.height, t->desc.height - crop.offset.y)
-                                              : static_cast<uint32_t>(t->desc.height - crop.offset.y);
+    if (source) {
+        crop.extent = source->viewport;  // (worked out by hold_present, from the corner)
+    } else {
+        crop.offset.x = std::clamp(w.crop.offset.x, 0, t->desc.width - 1);
+        crop.offset.y = std::clamp(w.crop.offset.y, 0, t->desc.height - 1);
+        crop.extent.width = w.crop.extent.width ? std::min<uint32_t>(w.crop.extent.width, t->desc.width - crop.offset.x)
+                                                : static_cast<uint32_t>(t->desc.width - crop.offset.x);
+        crop.extent.height = w.crop.extent.height ? std::min<uint32_t>(w.crop.extent.height, t->desc.height - crop.offset.y)
+                                                  : static_cast<uint32_t>(t->desc.height - crop.offset.y);
+    }
     const VkExtent2D extent{crop.extent.width * (reduced ? 3 : 4) / 4, crop.extent.height * (reduced ? 3 : 4) / 4};
     if (!chain_ || chain_->extent().width != extent.width || chain_->extent().height != extent.height ||
-        chain_->format() != t->vk_format || chain_->kind() != wanted_kind() || chain_->flow() != flow) {
+        chain_->format() != picture_format || chain_->kind() != wanted_kind() || chain_->flow() != flow) {
         if (chain_) retire();
-        if (!chain_ && !retired_) start_job(extent, t->vk_format, flow);
+        if (!chain_ && !retired_) start_job(extent, picture_format, flow);
         warm_ = 0;
         return;
     }
@@ -796,22 +866,26 @@ void FrameGen::present(Window& w, Texture* t) {
     }
     if (!pace_ok) {
         skip_pace_++;
+        probe::add(probe::kGenPace, 0);
         warm_ = 0;
         return;
     }
     if (dt > kHitchMs) hold_until_ = now + std::chrono::seconds(1);
     if (now < hold_until_) {
         skip_hold_++;
+        probe::add(probe::kGenHitch, 0);
         warm_ = 0;
         return;
     }
 
     const int index = next_;
     Slot& s = slots_[index];
+    probe::Timer fence_timer(probe::kGenFence);
     for (Extra& e : s.extra)  // (its extra pictures, the same 3 real frames ago)
         if (e.pending) {
             if (vkWaitForFences(c->device, 1, &e.done, VK_TRUE, kSlotWaitNs) != VK_SUCCESS) {
                 skip_busy_++;
+                probe::add(probe::kGenBusy, 0);
                 warm_ = 0;
                 return;
             }
@@ -821,12 +895,14 @@ void FrameGen::present(Window& w, Texture* t) {
         VkResult r = vkWaitForFences(c->device, 1, &s.done, VK_TRUE, kSlotWaitNs);
         if (r == VK_TIMEOUT) {
             skip_busy_++;
+            probe::add(probe::kGenBusy, 0);
             warm_ = 0;
             return;
         }
         if (r != VK_SUCCESS) return disable(std::string("vkWaitForFences: ") + vk_result_name(r));
         collect(index);
     }
+    fence_timer.stop();
     const uint64_t n = warm_;
     bool generate = false;
     uint32_t image = 0;
@@ -835,15 +911,21 @@ void FrameGen::present(Window& w, Texture* t) {
     const float t0 = 1.0f / static_cast<float>(std::max(m, 2));
     if (n >= kWarmFrames && t0 != chain_time_ && chain_->set_time(t0)) chain_time_ = t0;
     if (n >= kWarmFrames) {
+        probe::Timer image_timer(probe::kGenImage);
         VkResult r = vkAcquireNextImageKHR(c->device, w.swapchain, kAcquireNs, s.acquired, VK_NULL_HANDLE, &image);
+        image_timer.stop();
         if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) generate = true;
-        else if (r == VK_TIMEOUT || r == VK_NOT_READY || r == VK_ERROR_OUT_OF_DATE_KHR) skip_image_++;
+        else if (r == VK_TIMEOUT || r == VK_NOT_READY || r == VK_ERROR_OUT_OF_DATE_KHR) skip_image_++, probe::add(probe::kGenNoImage, 0);
         else return disable(std::string("vkAcquireNextImageKHR: ") + vk_result_name(r));
     } else if (n < kWarmFrames) {
         warming_++;
+        probe::add(probe::kGenWarming, 0);
     }
     // Sin imagen se graba igual la copia y lo compartido: la historia sigue llena para el frame siguiente.
-    if (!record_lsfg(index, *t, crop, n, generate) || (generate && !record_blit(s.blit, w, image))) return;
+    {
+        probe::Timer timer(probe::kGenRecord);
+        if (!record_lsfg(index, picture, crop, n, generate) || (generate && !record_blit(s.blit, w, image))) return;
+    }
 
     VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkSubmitInfo si[2] = {{VK_STRUCTURE_TYPE_SUBMIT_INFO}, {VK_STRUCTURE_TYPE_SUBMIT_INFO}};
@@ -857,7 +939,7 @@ void FrameGen::present(Window& w, Texture* t) {
     si[1].signalSemaphoreCount = 1;
     si[1].pSignalSemaphores = &s.rendered;
     vkResetFences(c->device, 1, &s.done);
-    if (VkResult r = vkQueueSubmit(c->queue, generate ? 2 : 1, si, s.done); r != VK_SUCCESS)
+    if (VkResult r = submit(generate ? 2 : 1, si, s.done, generate); r != VK_SUCCESS)
         return disable(std::string("vkQueueSubmit: ") + vk_result_name(r));
     s.pending = true;
     s.timed = queries_ != VK_NULL_HANDLE;
@@ -881,10 +963,12 @@ void FrameGen::present(Window& w, Texture* t) {
         pi.pNext = &times;
     }
     const int64_t queued_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
-    VkResult r = vkQueuePresentKHR(c->queue, &pi);
+    VkResult r = queue_present(pi);
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR && r != VK_ERROR_OUT_OF_DATE_KHR)
         return disable(std::string("vkQueuePresentKHR: ") + vk_result_name(r));
+    last_done_ = s.done;
     generated_++;
+    probe::add(probe::kGenMade, 0);
     hud::generated_frame();
     last_id_ = when.presentID;
     total_generated_++;
@@ -957,7 +1041,7 @@ void FrameGen::present_extras(Window& w, Slot& s, uint64_t n, int m, int64_t fir
         si[1].signalSemaphoreCount = 1;
         si[1].pSignalSemaphores = &e.rendered;
         vkResetFences(c->device, 1, &e.done);
-        if (VkResult q = vkQueueSubmit(c->queue, 2, si, e.done); q != VK_SUCCESS)
+        if (VkResult q = submit(2, si, e.done, true); q != VK_SUCCESS)
             return disable(std::string("vkQueueSubmit: ") + vk_result_name(q));
         e.pending = true;
         VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
@@ -974,10 +1058,12 @@ void FrameGen::present_extras(Window& w, Slot& s, uint64_t n, int m, int64_t fir
             times.pTimes = &when;
             pi.pNext = &times;
         }
-        r = vkQueuePresentKHR(c->queue, &pi);
+        r = queue_present(pi);
         if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR && r != VK_ERROR_OUT_OF_DATE_KHR)
             return disable(std::string("vkQueuePresentKHR: ") + vk_result_name(r));
+        last_done_ = e.done;
         generated_++;
+        probe::add(probe::kGenMade, 0);
         hud::generated_frame();
         last_id_ = when.presentID;
         total_generated_++;
@@ -993,9 +1079,12 @@ int64_t reserved_ns() { return g_framegen.reserved_ns(); }
 
 int64_t spacing_ns() { return g_framegen.spacing_ns(); }
 
-int64_t present_generated(Window& w, Texture* t, uint32_t* id) {
+void presented(VkFence done) { g_framegen.presented(done); }
+void wait_presented() { g_framegen.wait_presented(); }
+
+int64_t present_generated(Window& w, Texture* t, uint32_t* id, const PresentSource* source) {
     const uint64_t before = g_framegen.generated();
-    g_framegen.present(w, t);
+    g_framegen.present(w, t, source);
     if (g_framegen.generated() == before) return 0;
     if (id) *id = g_framegen.last_id();
     return g_framegen.last_present_ns();
