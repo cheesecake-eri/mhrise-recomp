@@ -22,6 +22,9 @@ void generated_frame();
 // "shaders building" line).
 void shader_queued();
 void shader_done();
+// A mod being added (GameActivity's import): its percent (0..100) and stage ("CONVERT 812/1600"), shown on the
+// overlay with a bar while it runs, even with the overlay off. percent < 0: done, the lines go.
+void import_progress(int percent, const char* stage);
 // Copia el HUD sobre la imagen del swapchain, que está en TRANSFER_DST_OPTIMAL (entre el blit y la barrera a
 // PRESENT_SRC). format es el del swapchain: solo se dibuja si es RGBA8 o BGRA8.
 void record(VkCommandBuffer cmd, VkImage image, VkExtent2D extent, VkFormat format);

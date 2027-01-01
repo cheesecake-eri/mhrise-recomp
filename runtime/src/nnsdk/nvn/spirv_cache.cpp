@@ -167,15 +167,22 @@ Cache::~Cache() {
     if (thread_.joinable()) thread_.join();
     if (fd_ >= 0 && fd_ != read_fd_) close(fd_);
     if (read_fd_ >= 0) close(read_fd_);
+    if (previous_fd_ >= 0) close(previous_fd_);
 }
 
-void Cache::open(const std::string& path, uint64_t build, const std::string& legacy) {
+bool& fresh_only_here() {
+    thread_local bool fresh = false;
+    return fresh;
+}
+
+void Cache::open(const std::string& path, uint64_t build, const std::string& legacy, uint32_t key_version) {
     std::lock_guard lock(mutex_);
     if (opened_) return;
     opened_ = true;
     path_ = path;
     legacy_ = legacy;
     build_ = build;
+    key_version_ = key_version;
     thread_ = std::thread([this] {
         migrate_legacy();
         load();
@@ -263,6 +270,24 @@ void Cache::load() {
         memcpy(&format, header + 8, 4);
         memcpy(&build, header + 16, 8);
         if (memcmp(header, kMagic, 8) == 0 && format == kFormat && build == build_) valid = kHeaderSize;
+        // Another translator's file whose keys mean the same (kKeyVersion; 0: written before it was recorded): kept as
+        // <path>.prev instead of emptied, unless the .prev there already is the bigger one (an upgrade cut short)
+        uint32_t keys = 0;
+        memcpy(&keys, header + 12, 4);
+        if (valid && keys == 0 && key_version_)  // (written before the key version was recorded: recorded now)
+            write_all(fd, reinterpret_cast<const uint8_t*>(&key_version_), 4, 12);
+        if (!valid && memcmp(header, kMagic, 8) == 0 && format == kFormat && size > kHeaderSize &&
+            (keys == key_version_ || keys == 0)) {
+            const std::string prev = path_ + ".prev";
+            struct stat ps {};
+            if (stat(prev.c_str(), &ps) != 0 || static_cast<uint64_t>(ps.st_size) <= size) {
+                close(fd);
+                if (rename(path_.c_str(), prev.c_str()) == 0)
+                    NVN_LOG("caché de SPIR-V: a new translator; the old one's %llu MB stay in use as %s until each "
+                            "shader is translated again\n", static_cast<unsigned long long>(size >> 20), prev.c_str());
+                fd = ::open(path_.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+            }
+        }
     }
     if (valid) {
         std::vector<uint8_t> buffer(1 << 20);  // headers read through a window, not one pread each
@@ -293,6 +318,7 @@ void Cache::load() {
         memset(header, 0, sizeof header);
         memcpy(header, kMagic, 8);
         memcpy(header + 8, &kFormat, 4);
+        memcpy(header + 12, &key_version_, 4);
         memcpy(header + 16, &build_, 8);
         if (ftruncate(fd, 0) == 0 && write_all(fd, header, sizeof header, 0)) valid = kHeaderSize;
     }
@@ -309,6 +335,7 @@ void Cache::load() {
         stats_.file_bytes = valid;
         loaded_ = true;
     }
+    load_previous();
     cv_.notify_all();
     NVN_LOG("caché de SPIR-V: %zu traducciones en %s (%llu MB%s%s), índice en %lld ms\n", loaded, path_.c_str(),
             static_cast<unsigned long long>(valid >> 20), rebuilt ? ", rehecha: otro traductor o rota" : "",
@@ -397,17 +424,29 @@ bool Cache::find(const Key& key, nvnshader::Translated& out) {
         return true;
     }
     const auto it = index_.find(key);
-    if (it == index_.end() || read_fd_ < 0) return false;
+    if (it == index_.end() || read_fd_ < 0) {
+        // Not this translator's yet: the previous one's, if it has it (not for the warm-up, which is redoing them)
+        if (fresh_only_here() || previous_fd_ < 0) return false;
+        const auto old = previous_.find(key);
+        if (old == previous_.end()) return false;
+        const auto [offset, length] = old->second;
+        const int fd = previous_fd_;  // (closed only by drop_previous, once the warm-up is through)
+        lock.unlock();
+        const bool ok = read_record(fd, offset, length, out);
+        lock.lock();
+        if (!ok) {
+            previous_.erase(key);
+            return false;
+        }
+        stats_.hits++;
+        stats_.previous_hits++;
+        return true;
+    }
     const uint64_t offset = it->second.first;
     const uint32_t length = it->second.second;
     const int fd = read_fd_;
     lock.unlock();
-    // Una sola lectura (suma de 8 bytes + datos, contiguos): en el almacenamiento compartido (FUSE) cada llamada cuesta.
-    std::vector<uint8_t> bytes(static_cast<size_t>(length) + 8);
-    uint64_t sum = 0;
-    const bool ok = read_all(fd, bytes.data(), bytes.size(), static_cast<off_t>(offset - 8)) &&
-                    (memcpy(&sum, bytes.data(), 8), fnv(bytes.data() + 8, length) == sum) &&
-                    deserialize(bytes.data() + 8, length, out);
+    const bool ok = read_record(fd, offset, length, out);
     lock.lock();
     if (!ok) {  // a broken record: forgotten, so a new translation of it is written again
         if (const auto again = index_.find(key); again != index_.end() && again->second.first == offset) index_.erase(again);
@@ -415,6 +454,79 @@ bool Cache::find(const Key& key, nvnshader::Translated& out) {
     }
     stats_.hits++;
     return true;
+}
+
+bool Cache::read_record(int fd, uint64_t offset, uint32_t length, nvnshader::Translated& out) {
+    // Una sola lectura (suma de 8 bytes + datos, contiguos): en el almacenamiento compartido (FUSE) cada llamada cuesta.
+    std::vector<uint8_t> bytes(static_cast<size_t>(length) + 8);
+    uint64_t sum = 0;
+    return read_all(fd, bytes.data(), bytes.size(), static_cast<off_t>(offset - 8)) &&
+           (memcpy(&sum, bytes.data(), 8), fnv(bytes.data() + 8, length) == sum) &&
+           deserialize(bytes.data() + 8, length, out);
+}
+
+// <path>.prev: the index of the previous translator's file (left there by load() on an upgrade), read-only. Its records
+// answer find() for shaders this translator hasn't redone yet, so a translator change costs no new preparation before
+// playing: the warm-up redoes them in the background and lets the file go at the end (drop_previous), as Peanuts'
+// in-place shader upgrade does. A kKeyVersion change still starts over (its keys mean something else).
+void Cache::load_previous() {
+    const std::string prev = path_ + ".prev";
+    const int fd = ::open(prev.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    struct stat st {};
+    uint8_t header[kHeaderSize] = {};
+    uint32_t format = 0, keys = 0;
+    const uint64_t size = fstat(fd, &st) == 0 ? static_cast<uint64_t>(st.st_size) : 0;
+    const bool readable = size >= kHeaderSize && read_all(fd, header, kHeaderSize, 0);
+    if (readable) {
+        memcpy(&format, header + 8, 4);
+        memcpy(&keys, header + 12, 4);
+    }
+    if (!readable || memcmp(header, kMagic, 8) != 0 || format != kFormat || (keys != key_version_ && keys != 0)) {
+        close(fd);
+        unlink(prev.c_str());  // broken, or keys that mean something else now: of no use
+        NVN_LOG("caché de SPIR-V: %s was broken or had keys of another kind, deleted\n", prev.c_str());
+        return;
+    }
+    std::unordered_map<Key, std::pair<uint64_t, uint32_t>, KeyHash> found;
+    std::vector<uint8_t> buffer(1 << 20);
+    uint64_t at = kHeaderSize, window = 0, window_size = 0;
+    while (at + kRecordHeader <= size) {
+        if (at < window || at + kRecordHeader > window + window_size) {
+            window = at;
+            window_size = std::min<uint64_t>(buffer.size(), size - at);
+            if (!read_all(fd, buffer.data(), static_cast<size_t>(window_size), static_cast<off_t>(window))) break;
+        }
+        const uint8_t* h = buffer.data() + (at - window);
+        uint32_t magic, length;
+        Key key;
+        memcpy(&magic, h, 4);
+        memcpy(&length, h + 4, 4);
+        memcpy(&key.a, h + 8, 8);
+        memcpy(&key.b, h + 16, 8);
+        if (magic != kRecordMagic || length > size - at - kRecordHeader) break;
+        found[key] = {at + kRecordHeader, length};
+        at += kRecordHeader + length;
+    }
+    NVN_LOG("caché de SPIR-V: %zu translations of the previous translator in %s, used until redone\n", found.size(),
+            prev.c_str());
+    std::lock_guard lock(mutex_);
+    previous_ = std::move(found);
+    previous_fd_ = fd;
+    stats_.previous = previous_.size();
+}
+
+void Cache::drop_previous() {
+    {
+        std::lock_guard lock(mutex_);
+        if (previous_fd_ < 0) return;
+        close(previous_fd_);
+        previous_fd_ = -1;
+        previous_.clear();
+        stats_.previous = 0;
+    }
+    unlink((path_ + ".prev").c_str());
+    NVN_LOG("caché de SPIR-V: every shader translated again by this translator, the previous one's file deleted\n");
 }
 
 void Cache::insert(const Key& key, const nvnshader::Translated& t) {

@@ -126,6 +126,9 @@ struct Options {
     // AMD and Samsung's Xclipse). Their compilers get an early discard wrong: alpha-tested cards (foliage, smoke, the
     // edges of cliffs) came out as whole flat quads in the scene's fog colour, the big brown sheets on an Xclipse 530.
     bool demote_reorder = false;
+    // Pixel shader that asks for the depth test before it runs (+0x718 of its control section, GLSL's
+    // early_fragment_tests): what it writes to storage is then only written where the test passes.
+    bool early_depth_test = false;
     // Compute of one Switch warp (32 invocations or fewer) on a GPU whose subgroups are smaller (the Mali: 16). Those
     // shaders share data through shared memory with no barrier, because a Maxwell warp runs in lockstep; split in two
     // subgroups, one half reads what the other hasn't written yet. With this a workgroup barrier goes in at each point

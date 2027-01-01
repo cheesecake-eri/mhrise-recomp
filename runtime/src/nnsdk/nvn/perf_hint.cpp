@@ -61,6 +61,7 @@ const Adpf& adpf() {
 std::atomic<APerformanceHintSession*> g_session{nullptr};
 std::atomic<bool> g_busy{false};  // hay un hilo creando la sesión o cambiando sus hilos
 std::vector<pid_t> g_in_session;  // los de la sesión (solo el hilo que presenta)
+std::vector<pid_t> g_refused;     // threads the system wouldn't take in a session (written by regroup while g_busy)
 int64_t g_target = 0;
 
 // El reloj de CPU de otro hilo del proceso (el de pthread_getcpuclockid, desde su tid)
@@ -84,6 +85,26 @@ void regroup(std::vector<pid_t> tids, int64_t target) {
             APerformanceHintSession* made = a.create_session(m, ids.data(), ids.size(), target);
             NVN_LOG("performance hints: session %s with %zu threads, target %.1f ms\n", made ? "created" : "refused",
                     ids.size(), target / 1e6);
+            if (!made && ids.size() > 1) {
+                // Refused as a group (one thread the system won't take, often one that isn't in the app's foreground
+                // group): each one alone, and the session with those it takes. All refused: the phone has no hint
+                // sessions (its power HAL doesn't do them), said so plainly.
+                std::vector<int32_t> taken;
+                for (int32_t id : ids) {
+                    APerformanceHintSession* one = a.create_session(m, &id, 1, target);
+                    if (!one) continue;
+                    taken.push_back(id);
+                    using Close = void (*)(APerformanceHintSession*);
+                    static const Close close = reinterpret_cast<Close>(
+                        dlsym(dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL), "APerformanceHint_closeSession"));
+                    if (close) close(one);
+                }
+                if (!taken.empty()) made = a.create_session(m, taken.data(), taken.size(), target);
+                NVN_LOG("performance hints: %zu of %zu threads accepted one by one; %s\n", taken.size(), ids.size(),
+                        made ? "session made with those" : taken.empty() ? "this phone doesn't do hint sessions" : "still refused");
+                for (int32_t id : ids)  // (left out from now on: the next frame regroups with the rest)
+                    if (std::find(taken.begin(), taken.end(), id) == taken.end()) g_refused.push_back(id);
+            }
             g_session = made;
         }
         g_busy = false;
@@ -103,6 +124,8 @@ void perf_hint_frame(int64_t period_ns) {
     }
     const int64_t target = std::max<int64_t>(period_ns, 8'000'000);
     std::vector<pid_t> tids = critical_threads();
+    if (!g_busy.load())
+        std::erase_if(tids, [](pid_t t) { return std::find(g_refused.begin(), g_refused.end(), t) != g_refused.end(); });
     std::sort(tids.begin(), tids.end());
     APerformanceHintSession* s = g_session.load();
 

@@ -950,6 +950,59 @@ int invoke(lua_State *L) {
       mod_lua::push_type_definition(L, f.db, obj.type);
       return 1;
     }
+    // REFramework's raw reads and writes at an offset of the object (read_dword(0x20) is an int array's first element:
+    // arrays keep their elements at 0x20 here too)
+    if (name.size() > 6 && (name.starts_with("read_") || name.starts_with("write_"))) {
+      const bool write = name[0] == 'w';
+      const std::string_view kind = name.substr(write ? 6 : 5);
+      size_t size = 0;
+      bool real = false, sign = false;
+      if (kind == "byte") size = 1;
+      else if (kind == "short") size = 2, sign = true;
+      else if (kind == "ushort") size = 2;
+      else if (kind == "dword") size = 4;
+      else if (kind == "qword") size = 8;
+      else if (kind == "float") size = 4, real = true;
+      else if (kind == "double") size = 8, real = true;
+      if (size) {
+        const lua_Integer offset = luaL_checkinteger(L, arg);
+        if (offset < 0 || offset > 0x1000000)
+          throw std::runtime_error("Offset out of the object: " + std::to_string(offset));
+        auto *at = reinterpret_cast<unsigned char *>(obj.address + offset);
+        if (write) {
+          if (real) {
+            const double v = luaL_checknumber(L, arg + 1);
+            if (size == 4) {
+              const float g = float(v);
+              memcpy(at, &g, 4);
+            } else
+              memcpy(at, &v, 8);
+          } else {
+            const uint64_t v = uint64_t(lua_isinteger(L, arg + 1) ? lua_tointeger(L, arg + 1)
+                                                                    : lua_Integer(luaL_checknumber(L, arg + 1)));
+            memcpy(at, &v, size);  // (little-endian: the low bytes)
+          }
+          return 0;
+        }
+        if (real) {
+          if (size == 4) {
+            float g;
+            memcpy(&g, at, 4);
+            lua_pushnumber(L, g);
+          } else {
+            double v;
+            memcpy(&v, at, 8);
+            lua_pushnumber(L, v);
+          }
+        } else {
+          uint64_t v = 0;
+          memcpy(&v, at, size);
+          if (sign && size == 2) v = uint64_t(int64_t(int16_t(v)));
+          lua_pushinteger(L, lua_Integer(v));
+        }
+        return 1;
+      }
+    }
     if (name == "get_field")
       return get_field(L, f, obj, luaL_checkstring(L, arg));
     if (name == "set_field")
@@ -1137,6 +1190,51 @@ int create_instance(lua_State *L) {
     lua_pushstring(L, e.what());
   }
   return lua_error(L);
+}
+
+// sdk.create_userdata(type, path): on PC REFramework loads the .user file through the engine's resource manager, a
+// native function it finds by scanning the Windows executable. Where the Switch game keeps that one hasn't been found
+// yet, so this fails plainly; the first call writes to the log the game's managed methods that might load a user file
+// (their names mention UserData, or their type is a resource manager), to find it from.
+int create_userdata(lua_State *L) {
+  auto &f = frame(L);
+  const char *type = luaL_checkstring(L, 1);
+  const char *path = luaL_checkstring(L, 2);
+  static bool listed = false;
+  if (!listed) {
+    listed = true;
+    auto lower = [](std::string_view v) {
+      std::string out(v);
+      for (auto &c : out) c = char(tolower(static_cast<unsigned char>(c)));
+      return out;
+    };
+    int shown = 0;
+    try {
+      for (uint32_t id = 1; size_t(id) * 72 < f.db.types.size() && shown < 400; ++id) {
+        const std::string owner = f.db.full_name(id);
+        const std::string owner_l = lower(owner);
+        const bool resource_type = owner_l.find("resourcemanager") != std::string::npos ||
+                                   owner_l == "via.userdata" || owner_l.find("resourceholder") != std::string::npos;
+        auto [first, count] = f.db.method_range(id);
+        for (uint32_t k = first; k < first + count && shown < 400; ++k) {
+          const std::string m = lower(f.db.method(k, id));
+          if (!resource_type && m.find("userdata") == std::string::npos) continue;
+          if (!resource_type && m.find("create") == std::string::npos && m.find("load") == std::string::npos &&
+              m.find("request") == std::string::npos && m.find("find") == std::string::npos)
+            continue;
+          fprintf(stderr, "[create_userdata] candidate %u: %s.%s -> %s\n", k, owner.c_str(),
+                  f.db.prototype(k, id).c_str(),
+                  f.db.full_name(f.db.parameter_type(f.db.signature_offset(k), 0)).c_str());
+          ++shown;
+        }
+      }
+    } catch (const std::exception &e) {
+      fprintf(stderr, "[create_userdata] listing stopped: %s\n", e.what());
+    }
+    fprintf(stderr, "[create_userdata] %d candidate methods listed\n", shown);
+  }
+  return luaL_error(L, "sdk.create_userdata(\"%s\", \"%s\") isn't available in this port yet (the game's .user "
+                       "loader on the Switch hasn't been found)", type, path);
 }
 
 int create_number(lua_State *L) {
@@ -1728,6 +1826,7 @@ void open_live_read(lua_State *L, ReadFrame &f) {
         {"get_managed_singleton", singleton},
         {"call_native_func", call_native_func},
         {"create_instance", create_instance}, {"create_ref", create_ref},
+        {"create_userdata", create_userdata},
         {"get_primary_camera", primary_camera},
         {"create_managed_array", create_array}}) {
     lua_pushlightuserdata(L, &f);

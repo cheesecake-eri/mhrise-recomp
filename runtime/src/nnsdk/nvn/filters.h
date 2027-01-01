@@ -12,6 +12,9 @@ namespace nvn::filters {
 // caller keeps src.
 bool apply(VkCommandBuffer cmd, VkImageView src, VkFormat format, VkExtent2D extent, VkImage& image, VkImageView& view);
 
+// Whether a filter is chosen (mhr.ini, looked at once a second)
+bool chosen();
+
 // The same for a generated frame (lsfg/framegen.cpp), with its own image: without it, generated frames went out
 // unfiltered between filtered real ones, and the picture flickered at the game's frame rate.
 bool apply_generated(VkCommandBuffer cmd, VkImageView src, VkFormat format, VkExtent2D extent, VkImage& image,

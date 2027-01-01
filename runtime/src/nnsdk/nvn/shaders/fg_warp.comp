@@ -7,7 +7,10 @@
 // or uncovered. Of the two ways, the one that both checks out and matches better; its two samples averaged where they
 // agree, else the sample from the frame where it was measured (that one does see it). Bicubic samples, so the made
 // picture is as sharp as the real ones. A pixel the same in both frames (the HUD, still scenery) keeps B's own; where
-// nothing matches at all (a cut, a flash), B.
+// nothing matches at all (a cut, a flash), B. A sample that would come from the HUD over moving scenery (the same in
+// both frames although the motion there says it should have changed: Bloodframe's overlay test, mako/mask.comp) isn't
+// taken for a moving pixel: the other frame's sample alone, so the HUD isn't dragged along with the scenery under it.
+// The flows are the finest level's after fg_median.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform sampler2D frame_a;
 layout(binding = 1) uniform sampler2D frame_b;
@@ -45,6 +48,24 @@ vec3 bicubic(sampler2D s, vec2 x) {
 
 float most(vec3 v) { return max(v.r, max(v.g, v.b)); }
 
+// Is the picture at y (pixels) a static overlay over moving content? The same in A and B (to 1.5 of 255) where the motion
+// is at least two pixels, and B where that motion leads differs from it (by 6 of 255): what moved isn't what's there
+bool overlay_at(vec2 y) {
+    ivec2 c = clamp(ivec2(y), ivec2(0), p.size - 1);
+    vec3 a = texelFetch(frame_a, c, 0).rgb;
+    if (most(abs(a - texelFetch(frame_b, c, 0).rgb)) > 1.5 / 255.0) return false;
+    vec2 at = vec2(c) + 0.5, d = flow_at(true, at);
+    return dot(d, d) >= 4.0 && most(abs(bilinear(frame_b, at + d) - a)) > 6.0 / 255.0;
+}
+
+// The two samples of a way, a from A at sa and b from B at sb, without one that lands on the HUD (see overlay_at)
+vec3 blend(vec3 a, vec3 b, vec2 sa, vec2 sb, vec2 x, vec3 both) {
+    bool hud_a = distance(sa, x) > 1.0 && overlay_at(sa), hud_b = distance(sb, x) > 1.0 && overlay_at(sb);
+    if (hud_a && !hud_b) return b;
+    if (hud_b && !hud_a) return a;
+    return both;
+}
+
 void main() {
     ivec2 q = ivec2(gl_GlobalInvocationID.xy);
     if (q.x >= p.size.x || q.y >= p.size.y) return;
@@ -81,11 +102,11 @@ void main() {
     } else if (err_f + (ok_f ? 0.0 : 0.5) <= err_g + (ok_g ? 0.0 : 0.5)) {
         vec3 a = sharp ? bicubic(frame_a, pa) : bilinear(frame_a, pa);
         vec3 b = sharp ? bicubic(frame_b, x + u * f) : bilinear(frame_b, x + u * f);
-        outc = ok_f ? mix(mix(a, b, t), a, smoothstep(0.03, 0.10, err_f)) : a;
+        outc = blend(a, b, pa, x + u * f, x, ok_f ? mix(mix(a, b, t), a, smoothstep(0.03, 0.10, err_f)) : a);
     } else {
         vec3 a = sharp ? bicubic(frame_a, x + t * g) : bilinear(frame_a, x + t * g);
         vec3 b = sharp ? bicubic(frame_b, pb) : bilinear(frame_b, pb);
-        outc = ok_g ? mix(mix(a, b, t), b, smoothstep(0.03, 0.10, err_g)) : b;
+        outc = blend(a, b, x + t * g, pb, x, ok_g ? mix(mix(a, b, t), b, smoothstep(0.03, 0.10, err_g)) : b);
     }
     imageStore(dst, q, vec4(mix(b0, outc, smoothstep(0.006, 0.02, still)), 1.0));
 }

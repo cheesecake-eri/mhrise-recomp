@@ -3,6 +3,7 @@
 // one choice for both, so a generated frame looks like the real ones around it.
 
 #include "nnsdk/nvn/filters.h"
+#include "nnsdk/nvn/commands.h"
 
 #include <algorithm>
 #include <chrono>
@@ -191,6 +192,7 @@ private:
         if (out_.image && extent_.width == extent.width && extent_.height == extent.height) return true;
         VkContext* c = vk();
         if (out_.image) {  // (rare: a new size, or frame generation turned on with another. The GPU may still read the old one)
+            vk_submit_drain();
             vkDeviceWaitIdle(c->device);
             vkDestroyImageView(c->device, out_.view, nullptr);
             vkDestroyImage(c->device, out_.image, nullptr);
@@ -245,6 +247,8 @@ Filters g_filters, g_generated;
 bool apply(VkCommandBuffer cmd, VkImageView src, VkFormat format, VkExtent2D extent, VkImage& image, VkImageView& view) {
     return g_filters.apply(cmd, src, format, extent, image, view);
 }
+
+bool chosen() { return choice().effect > 0; }
 
 bool apply_generated(VkCommandBuffer cmd, VkImageView src, VkFormat format, VkExtent2D extent, VkImage& image,
                      VkImageView& view) {

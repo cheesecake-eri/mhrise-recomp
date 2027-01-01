@@ -80,10 +80,14 @@ public:
     // Empieza a leer el fichero en un hilo propio, que después escribe lo nuevo. Solo cuenta la primera llamada.
     // legacy: where an earlier build kept it (the shared data folder, a FUSE mount); if there is one there and none at `path`, it
     // is moved to `path` first (on the same thread, before the index is read) and the old one removed.
-    void open(const std::string& path, uint64_t build, const std::string& legacy = {});
+    // key_version: what the keys mean (program.cpp's kKeyVersion). A file from another build (translator) with the same
+    // key_version is kept as <path>.prev and still answers find() until its shaders are translated again (drop_previous).
+    void open(const std::string& path, uint64_t build, const std::string& legacy = {}, uint32_t key_version = 0);
     // La traducción con esa clave. Si el fichero aún se está leyendo, la primera vez espera como mucho 500 ms (una SD
     // atascada no para el frame más).
     bool find(const Key& key, nvnshader::Translated& out);
+    // The warm-up has translated everything again with this translator: <path>.prev is let go
+    void drop_previous();
     // A la memoria y, si hay fichero, a la cola para añadirla (si no estaba ya en él).
     void insert(const Key& key, const nvnshader::Translated& t);
     // Espera a que el fichero esté leído (el precalentado de pipelines lo necesita entero). false si la caché no se abrió
@@ -99,6 +103,8 @@ public:
         bool full = false;     // the last record wasn't written: the storage is short (kMinFreeBytes) or the backstop
         bool rebuilt = false;  // el fichero no valía (otro traductor, otro formato o roto): se vació
         bool cut = false;      // tenía un final roto: se cortó
+        size_t previous = 0;       // translations in <path>.prev (the previous translator's), still used
+        size_t previous_hits = 0;  // find that took one of them
     };
     Stats stats();
     // Pruebas: espera a que se haya leído el fichero y escrito todo lo pendiente.
@@ -111,7 +117,12 @@ private:
 
     std::mutex mutex_;
     std::condition_variable cv_;
+    void load_previous();
+    bool read_record(int fd, uint64_t offset, uint32_t length, nvnshader::Translated& out);
     std::unordered_map<Key, std::pair<uint64_t, uint32_t>, KeyHash> index_;  // on disk: the payload's offset, size
+    std::unordered_map<Key, std::pair<uint64_t, uint32_t>, KeyHash> previous_;  // the same, in <path>.prev
+    int previous_fd_ = -1;
+    uint32_t key_version_ = 0;
     std::unordered_map<Key, std::vector<uint8_t>, KeyHash> pending_;        // added, not written (yet, or ever)
     std::deque<Key> queue_;
     bool opened_ = false, loaded_ = false, gave_up_ = false, stop_ = false, writing_ = false;
@@ -124,6 +135,9 @@ private:
 
 // La del proceso (no se destruye nunca).
 Cache& global();
+
+// This thread wants only the current translator's output (the warm-up's workers, which redo the previous one's)
+bool& fresh_only_here();
 
 
 }  // namespace nvn::spirv_cache

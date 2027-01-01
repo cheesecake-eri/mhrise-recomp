@@ -1,12 +1,18 @@
+#include "nnsdk/nvn/cmd_thread.h"
 #include "nnsdk/nvn/vk.h"
 
 #include <sys/stat.h>
 #include <unistd.h>
+#ifndef __ANDROID__
+#include <SDL3/SDL_vulkan.h>
+#endif
+#ifndef __ANDROID__
+#include <SDL3/SDL_vulkan.h>
+#endif
 
 #include <cstdlib>
 #include <cstring>
 #include <string>
-#include <mutex>
 #include <vector>
 
 #include "nnsdk/nvn/driver.h"
@@ -135,10 +141,17 @@ bool create(VkContext& c, bool system_driver) {
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "MH Rise port";
     app.apiVersion = VK_API_VERSION_1_1;
+#ifdef __ANDROID__
     const char* instance_ext[] = {VK_KHR_SURFACE_EXTENSION_NAME, VK_KHR_ANDROID_SURFACE_EXTENSION_NAME};
+    const uint32_t instance_ext_count = 2;
+#else
+    Uint32 surface_count = 0;  // Linux: the extensions SDL's window needs (X11, Wayland)
+    const char* const* instance_ext = SDL_Vulkan_GetInstanceExtensions(&surface_count);
+    const uint32_t instance_ext_count = surface_count;
+#endif
     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ici.pApplicationInfo = &app;
-    ici.enabledExtensionCount = 2;
+    ici.enabledExtensionCount = instance_ext_count;
     ici.ppEnabledExtensionNames = instance_ext;
     if (VkResult r = vkCreateInstance(&ici, nullptr, &c.instance); r != VK_SUCCESS) {
         NVN_LOG("vkCreateInstance: %s\n", vk_result_name(r));
@@ -437,6 +450,9 @@ bool create(VkContext& c, bool system_driver) {
         c.draw_indexed_indirect_count = reinterpret_cast<PFN_vkCmdDrawIndexedIndirectCountKHR>(
             vkGetDeviceProcAddr(c.device, "vkCmdDrawIndexedIndirectCountKHR"));
         c.draw_indirect_count = reinterpret_cast<PFN_vkCmdDrawIndirectCountKHR>(vkGetDeviceProcAddr(c.device, "vkCmdDrawIndirectCountKHR"));
+        // (the executor records them into its command buffer: through the recording thread, in order: cmd_thread.cpp)
+        c.draw_indexed_indirect_count = cmd_thread_wrap_indexed_count(c.draw_indexed_indirect_count);
+        c.draw_indirect_count = cmd_thread_wrap_count(c.draw_indirect_count);
     }
     if (const char* probe = getenv("NIER_SONDA_MEMORIA"); probe && *probe) probe_limits(c);
     return true;
@@ -445,11 +461,9 @@ bool create(VkContext& c, bool system_driver) {
 }  // namespace
 
 VkContext* vk() {
-    static VkContext context;
-    static bool ok = false;
-    static std::once_flag once;
-    std::call_once(once, [] {
-        ok = create(context, false);
+    static VkContext* const created = []() -> VkContext* {
+        static VkContext context;
+        bool ok = create(context, false);
         if (!ok && driver::custom()) {  // con el driver del usuario no arrancó: el del sistema, en este mismo arranque
             driver::give_up("could not create the instance, GPU or device");
             if (context.device) vkDestroyDevice(context.device, nullptr);
@@ -457,8 +471,9 @@ VkContext* vk() {
             context = VkContext{};
             ok = create(context, true);
         }
-    });
-    return ok ? &context : nullptr;
+        return ok ? &context : nullptr;
+    }();
+    return created;
 }
 
 }  // namespace nvn

@@ -2,7 +2,11 @@
 // de la ventana del juego (1280x720) son nuestras; al presentar se copian a la imagen del swapchain.
 // Primer paso: se presenta el último ClearColor que el juego hizo sobre la textura.
 
+#ifdef __ANDROID__
 #include <android/native_window.h>
+#else
+#include <SDL3/SDL_vulkan.h>
+#endif
 #include <dlfcn.h>
 #include <pthread.h>
 #include <time.h>
@@ -23,6 +27,7 @@
 #include "nnsdk/nvn/commands.h"
 #include "nnsdk/nvn/driver.h"
 #include "nnsdk/nvn/flags.h"
+#include "nnsdk/nvn/frame_probe.h"
 #include "nnsdk/nvn/fsr.h"
 #include "nnsdk/nvn/hud.h"
 #include "nnsdk/nvn/lsfg/framegen.h"
@@ -48,6 +53,9 @@ struct PresentSlot {
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     VkSemaphore acquired = VK_NULL_HANDLE, rendered = VK_NULL_HANDLE;
     VkFence done = VK_NULL_HANDLE;
+    VkQueryPool stamps = VK_NULL_HANDLE;  // (perf_stats) a timestamp at each end of cmd: frame_probe.h
+    bool stamped = false;
+    uint64_t frame = 0;  // (whose picture: the stamps')
 };
 struct Presenter {
     VkCommandPool pool = VK_NULL_HANDLE;
@@ -63,15 +71,30 @@ std::mutex g_present_mutex;
 // The swapchain's short side at most (see create_swapchain)
 constexpr uint32_t kMaxShortSide = 1080;
 
+#ifndef __ANDROID__
+// Linux: the window's size in pixels, as the loader's SDL window last said it (NnsdkWindow::size)
+VkExtent2D window_size() {
+    const uint64_t size = nnsdk::host().window_state->size.load(std::memory_order_acquire);
+    return {static_cast<uint32_t>(size), static_cast<uint32_t>(size >> 32)};
+}
+#endif
+
 bool create_swapchain(nvn::Window& w) {
     nvn::VkContext* c = nvn::vk();
     if (!c) return false;
+#ifdef __ANDROID__
     VkAndroidSurfaceCreateInfoKHR sci{VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR};
     sci.window = static_cast<ANativeWindow*>(w.native_window);
     if (VkResult r = vkCreateAndroidSurfaceKHR(c->instance, &sci, nullptr, &w.surface); r != VK_SUCCESS) {
         NVN_LOG("vkCreateAndroidSurfaceKHR: %s\n", nvn::vk_result_name(r));
         return false;
     }
+#else
+    if (!SDL_Vulkan_CreateSurface(static_cast<SDL_Window*>(w.native_window), c->instance, nullptr, &w.surface)) {
+        NVN_LOG("SDL_Vulkan_CreateSurface: %s\n", SDL_GetError());
+        return false;
+    }
+#endif
     VkSurfaceCapabilitiesKHR caps;
     vkGetPhysicalDeviceSurfaceCapabilitiesKHR(c->gpu, w.surface, &caps);
     uint32_t count = 0;
@@ -86,6 +109,9 @@ bool create_swapchain(nvn::Window& w) {
     // da el tamaño ya en horizontal (1920x1080) con una rotación de 90°. Pretransformar obligaría a
     // dibujar girado (el blit no puede), así que se pide sin transformar y la gira el compositor.
     w.extent = caps.currentExtent;
+#ifndef __ANDROID__
+    if (w.extent.width == UINT32_MAX) w.extent = window_size();  // Wayland: the swapchain sets it
+#endif
     // The picture is at most 1080 lines on its short side: the game renders 720p, and past 1080 FSR, the filter, the
     // letterbox clear and the copy to the swapchain only cost more (1440p is 1.8 times the pixels of 1080p for the same
     // picture). Android gives the window a buffer of this size and scales it to the screen in the display hardware
@@ -455,15 +481,17 @@ struct BaseResolution {
     int lines;
 };
 BaseResolution base_resolution() {
-    if (NVN_FLAG("resolution_720")) return {1.33334f, 720};
-    if (NVN_FLAG("resolution_648")) return {1.20001f, 648};
-    if (NVN_FLAG("resolution_576")) return {1.06668f, 576};
+    // The rate multiplies the game's own share of the output, 0.75 in handheld mode and 0.7 docked
+    const float share = nnsdk::docked() ? 0.75f / 0.7f : 1.0f;
+    if (NVN_FLAG("resolution_720")) return {1.33334f * share, 720};
+    if (NVN_FLAG("resolution_648")) return {1.20001f * share, 648};
+    if (NVN_FLAG("resolution_576")) return {1.06668f * share, 576};
     // Lower than the game's: for weak GPUs (the dynamic resolution still steps down from there, never under 0.2,
     // which the game uses while loading)
-    if (NVN_FLAG("resolution_480")) return {0.88890f, 480};
-    if (NVN_FLAG("resolution_432")) return {0.80001f, 432};
-    if (NVN_FLAG("resolution_360")) return {0.66668f, 360};
-    if (NVN_FLAG("resolution_240")) return {0.44445f, 240};
+    if (NVN_FLAG("resolution_480")) return {0.88890f * share, 480};
+    if (NVN_FLAG("resolution_432")) return {0.80001f * share, 432};
+    if (NVN_FLAG("resolution_360")) return {0.66668f * share, 360};
+    if (NVN_FLAG("resolution_240")) return {0.44445f * share, 240};
     return {1.0f, 540};
 }
 
@@ -487,6 +515,9 @@ struct DynamicResolution {
     int settle = 0;          // frames of GPU samples still to see after a load before it may step down for anything short of a heavy overrun
     uint64_t disturbed = 0;  // the stalls counters' sum at the last frame (see below)
     int stalled_run = 0;     // frames in a row that were
+    float wrote = 0.0f;      // what this wrote last (0: nothing yet)
+    int overwritten = 0;     // frames, among the recent ones, that found something else there (the game writing it too)
+    int yield_frames = 0;    // frames left of leaving it to the game (see below)
 };
 DynamicResolution g_dynres;
 
@@ -517,6 +548,25 @@ void dynamic_resolution(int64_t period_ns) {
         d.count = d.next = 0;
         d.since_change = 1000;
         d.settle = 90;
+        d.wrote = 0.0f;  // (the game's own value now, and its 1,0 after: not someone else's)
+        return;
+    }
+    // Someone else writing it each frame (a game path this didn't know of): both writing it every frame made the scene's
+    // size alternate frame by frame, a flicker as fast as the screen. So: if what this wrote last isn't there 4 times
+    // within ~2 s (outside loads, above), it's left to the game for 10 s, and the log says so.
+    if (d.wrote != 0.0f && now != d.wrote) d.overwritten += 15;
+    else if (d.overwritten > 0) d.overwritten--;
+    if (d.yield_frames > 0) {
+        d.yield_frames--;
+        d.wrote = 0.0f;
+        return;
+    }
+    if (d.overwritten >= 60) {
+        static int said = 0;
+        if (said++ < 8) NVN_LOG("resolución dinámica: something else writes the game's ImageQualityRate too (%.3f, this wrote %.3f): left to it for 10 s\n", now, d.wrote);
+        d.overwritten = 0;
+        d.yield_frames = 300;
+        d.wrote = 0.0f;
         return;
     }
     const BaseResolution base = base_resolution();
@@ -529,6 +579,7 @@ void dynamic_resolution(int64_t period_ns) {
     if (NVN_FLAG("no_dynamic_resolution")) {
         d.level = 0;
         if (now != base.rate) *rate = base.rate;
+        d.wrote = base.rate;
         d.written = base.rate != 1.0f;
         return;
     }
@@ -557,14 +608,17 @@ void dynamic_resolution(int64_t period_ns) {
         const double budget = static_cast<double>(period_ns);
         auto last = [&](int k) { return d.samples[(d.next - 1 - k + 180) % 90]; };
         int level = d.level;
-        if (d.count >= 8 && d.since_change >= 15 && level + 1 < kLevels) {
-            double sum = 0;
-            int over = 0;
-            for (int k = 0; k < 8; k++) sum += last(k), over += last(k) > budget;
+        // Down a step when the last 30 frames' mean is over 93 % of the budget, or the last 8's over 125 % (a heavy
+        // overrun), and at least 60 frames (2 s at 30 fps) after the last change. Each change costs a frame of the TAA's
+        // history (a flash); it went down as soon as 2 of 8 frames were over, 15 frames apart, so a scene at the edge of
+        // the budget stepped 1.0 -> 0.733 within 2 s after every load and flashed at each step.
+        if (d.count >= 30 && d.since_change >= 60 && level + 1 < kLevels) {
+            double sum30 = 0, sum8 = 0;
+            for (int k = 0; k < 30; k++) sum30 += last(k), sum8 += k < 8 ? last(k) : 0;
             const bool cpu_fits = nvn::last_frame_run_ns() < 0.85 * budget;
             // (just after a load only a heavy overrun counts: the scene hasn't settled)
-            const bool heavy = sum / 8 > 1.25 * budget;
-            if ((sum / 8 > 0.91 * budget || over >= 2) && cpu_fits && (d.settle == 0 || heavy)) level++;
+            const bool heavy = sum8 / 8 > 1.25 * budget;
+            if ((sum30 / 30 > 0.93 * budget || heavy) && cpu_fits && (d.settle == 0 || heavy)) level++;
         }
         if (level == d.level && d.count >= 90 && d.since_change >= 90 && level > 0) {
             int64_t worst = 0;
@@ -587,6 +641,7 @@ void dynamic_resolution(int64_t period_ns) {
         *rate = want;
         d.written = d.written || want != 1.0f;
     }
+    d.wrote = want;
 }
 
 // Registro de ritmo (siempre, sin <datos>/verbose_log): cada 10 s, si hubo algún frame de más de 40 ms (por debajo de 30 fps,
@@ -653,7 +708,11 @@ void log_pace(const nvn::Window& w) {
 // (30 jugando, 60 en las cargas). El paso del juego es variable (ver GameClock): entre 7,5 y 60 fps va a su velocidad, así
 // que bajar el límite ahorra GPU y batería sin cámara lenta; subirlo pide más. En las cargas el juego pide 60 y se le deja
 // (un límite bajo las alargaría).
+// fps_90 / fps_120 (experimental): above the Switch's 60. The game's step is measured (GameClock), so it should keep
+// its speed if it takes steps under one 60 Hz frame; the log says what step it takes (present: "above 60").
 int fps_cap() {
+    if (NVN_FLAG("fps_120")) return 120;
+    if (NVN_FLAG("fps_90")) return 90;
     if (NVN_FLAG("60fps")) return 60;
     if (NVN_FLAG("fps_45")) return 45;
     if (NVN_FLAG("fps_40")) return 40;
@@ -675,7 +734,7 @@ float game_max_fps(int cap) {
     if (ours == 0.0f || now != ours) wanted = now;  // lo ha cambiado el juego
     float target = wanted;
     if (cap) {
-        target = wanted >= 60.0f ? 60.0f : static_cast<float>(cap);
+        target = wanted >= 60.0f ? std::max(60.0f, static_cast<float>(cap)) : static_cast<float>(cap);
         if (now != target) max_fps = target;
         ours = target;
     } else if (ours != 0.0f) {
@@ -700,7 +759,12 @@ void follow_native_window(nvn::Window& w) {
     if (serial == state->done.load(std::memory_order_relaxed)) return;
     void* now = state->window.load(std::memory_order_acquire);
     nvn::VkContext* c = nvn::vk();
-    if (now != w.native_window || !w.swapchain) {
+#ifdef __ANDROID__
+    const bool resized = false;
+#else
+    const bool resized = true;  // the same SDL window, a new size (a new serial): the swapchain is made again at it
+#endif
+    if (now != w.native_window || !w.swapchain || resized) {
         {
             std::lock_guard queue_lock(nvn::vk_queue_mutex());
             vkQueueWaitIdle(c->queue);  // lo presentado en la vieja, terminado antes de soltarla
@@ -739,33 +803,91 @@ namespace {
 // Switch: no_present_grid in mhr.ini turns it off.
 class GridPacer {
 public:
-    // Fills `when` for the frame about to be presented; false: present it untimed.
+    // Fills `when` for the frame about to be presented (an id always, so the screen's times keep coming; a time only
+    // on the grid); false: present it without the struct.
+    //
+    // Slots as gu-native's present_pacing.c (khorne-hub/gu-native, from MH4U for Android's app_native/present_pacing):
+    //  - a frame's slot is the last one's plus n refreshes, or, if that is sooner than the margin from now, the first
+    //    refresh that is not (that frame is shown a refresh late, once); after a hitch of more than a period the cadence
+    //    starts again a refresh after it, so the frames after it don't carry its lateness;
+    //  - the margin is what the compositor needs to take a buffer for a refresh: two refreshes to start (the display's
+    //    presentation deadline isn't asked here), within half a refresh and three; a frame shown a refresh later than the
+    //    others a second time within 30 s raises it by 2 ms for good. Before, the time asked was "now" whenever the last
+    //    slot had passed: a buffer queued a few ms before a refresh missed it, and a 30 fps game showed its frames 16 and
+    //    50 ms in turn;
+    //  - frames that keep coming a whole refresh early (the game's limiter runs on its own clock) move the slots a
+    //    refresh earlier once they have for 2 s (doubled each time within 10 s, up to 32 s): before, slots more than two
+    //    frames ahead started over at "now", a visible jump each time;
+    //  - the refresh period is measured from the times past presents reached the screen (once they span 2 s), not taken
+    //    from vkGetRefreshCycleDurationGOOGLE alone (16.68 ms on a panel whose refreshes come every 16.667: slots chained
+    //    on it drift half a refresh in 15 s), and every slot is put on the grid of the newest refresh seen;
+    //  - those past times are read every half second, not every frame (each read is a call to SurfaceFlinger).
     bool next(nvn::VkContext* c, nvn::Window& w, int64_t period_ns, VkPresentTimeGOOGLE& when) {
         if (NVN_FLAG("no_present_grid") || !c->display_timing) return false;
         if (w.swapchain != swap_) start(c, w.swapchain);
         frame_rate(w, period_ns);
-        if (++presents_ == requery_at_) requery(c, w.swapchain);
-        if (refresh_ <= 0) return false;
-        const double holds = static_cast<double>(period_ns) / static_cast<double>(refresh_);
-        const int n = static_cast<int>(std::lround(holds));
-        if (n < 2 || std::fabs(holds - n) > 0.08) {
-            last_ = 0;
-            return false;
-        }
-        drain(c, w.swapchain);
-        const int64_t now = mono_ns(), step = n * refresh_;
-        int64_t desired = last_ ? last_ + step : now;
-        if (desired + refresh_ / 2 < now || desired > now + 2 * step) desired = now;  // late, or far ahead: start over
-        last_ = desired;
+        const int64_t now = mono_ns();
+        if (now - period_at_ >= 2'000'000'000) ask_period(c, now);
+        if (get_past_ && now - past_at_ >= 500'000'000) read_past(c, now);
         const uint32_t id = 0x80000001u + 2 * counter_++;  // odd with the top bit: LsfgPacer's ids never look like these
-        sent_[(id >> 1) % kRing] = {id, desired};
         when.presentID = id;
-        when.desiredPresentTime = static_cast<uint64_t>(std::max<int64_t>(desired - refresh_ / 2, 0));
+        when.desiredPresentTime = 0;  // (no time: the present's timing is still recorded)
+        const int64_t period = period_;
+        int n = 1;
+        if (period > 0 && period_ns > 0) {
+            const double holds = static_cast<double>(period_ns) / static_cast<double>(period);
+            n = static_cast<int>(std::lround(holds));
+            if (std::fabs(holds - n) > 0.08) n = 1;
+        }
+        if (period > 0 && (!margin_ || std::llabs(period - margin_period_) > period / 20)) {  // (again at a new rate)
+            margin_ = std::clamp<int64_t>(2 * period, period / 2, 3 * period);
+            margin_period_ = period;
+            margin_at_ = now;
+            NVN_LOG("present grid: the screen refreshes every %.3f ms (%.1f Hz), margin %.1f ms\n", period / 1e6, 1e9 / period,
+                    margin_ / 1e6);
+        }
+        if (n < 2 || vsync_ <= 0 || period <= 0) {  // not a whole fraction, or the grid not known yet: shown when ready
+            last_slot_ = last_frame_slot_ = run_since_ = 0;
+            anew_ = false;
+            return true;
+        }
         if (logged_n_ != n) {
             logged_n_ = n;
-            NVN_LOG("present grid: %d refreshes of %.2f ms a frame (%.1f fps)\n", n, refresh_ / 1e6,
-                    1e9 / step);
+            NVN_LOG("present grid: %d refreshes a frame (%.1f fps)\n", n, 1e9 / (n * period));
         }
+        const int64_t t = now + margin_;
+        int64_t earliest = on_grid(t);  // the first refresh of the grid at or after now + margin
+        if (earliest < t) earliest += period;
+        if (last_slot_ && last_slot_ < now - 4 * period * n) {  // nothing presented for a while: a new start
+            last_slot_ = last_frame_slot_ = run_since_ = moved_at_ = 0;
+            anew_ = false;
+        }
+        if (last_slot_) last_slot_ = on_grid(last_slot_);  // (the slots taken, on the newest grid)
+        if (last_frame_slot_) last_frame_slot_ = on_grid(last_frame_slot_);
+        int64_t slot = std::max(earliest, last_slot_);
+        const int64_t want = last_frame_slot_ + (anew_ ? period : n * period);
+        const bool late = last_frame_slot_ && want < earliest;
+        anew_ = late && earliest - want > period;
+        if (!last_frame_slot_ || want < earliest) {
+            if (moved_at_ && now - moved_at_ < 10'000'000'000) window_ = std::min<int64_t>(window_ * 2, 32'000'000'000);  // (moved too soon)
+            moved_at_ = run_since_ = 0;
+        } else {
+            slot = std::max(slot, want);
+            if (want - earliest >= period) {  // a whole refresh early
+                if (!run_since_) run_since_ = now;
+                if (now - run_since_ >= window_ && slot == want) {
+                    slot -= period;  // (still not before `earliest`)
+                    moved_at_ = now;
+                    run_since_ = 0;
+                }
+            } else {
+                run_since_ = 0;
+            }
+            slot = std::max(slot, last_slot_);
+        }
+        last_frame_slot_ = last_slot_ = slot;
+        sent_[(id >> 1) % kRing] = {id, slot, period};
+        when.desiredPresentTime = static_cast<uint64_t>(std::max<int64_t>(slot - period / 2, 0));
         return true;
     }
 
@@ -773,7 +895,7 @@ private:
     static constexpr uint32_t kRing = 64;
     struct Sent {
         uint32_t id = 0;
-        int64_t desired = 0;
+        int64_t slot = 0, period = 0;
     };
     static int64_t mono_ns() {
         timespec ts;
@@ -782,47 +904,76 @@ private:
     }
     void start(nvn::VkContext* c, VkSwapchainKHR swap) {
         swap_ = swap;
-        last_ = 0;
-        presents_ = 0;
-        requery_at_ = 30;
+        vsync_ = past_at_ = asked_ = ref_ = 0;
+        last_slot_ = last_frame_slot_ = run_since_ = moved_at_ = 0;
+        anew_ = false;
+        n_after_ = 0;
+        for (Sent& e : sent_) e = {};
         get_past_ = reinterpret_cast<PFN_vkGetPastPresentationTimingGOOGLE>(
             vkGetDeviceProcAddr(c->device, "vkGetPastPresentationTimingGOOGLE"));
-        refresh_ = 0;
-        read_refresh(c, swap);
-    }
-    void read_refresh(nvn::VkContext* c, VkSwapchainKHR swap) {
-        auto get = reinterpret_cast<PFN_vkGetRefreshCycleDurationGOOGLE>(
+        get_refresh_ = reinterpret_cast<PFN_vkGetRefreshCycleDurationGOOGLE>(
             vkGetDeviceProcAddr(c->device, "vkGetRefreshCycleDurationGOOGLE"));
+        ask_period(c, mono_ns());
+    }
+    // The period the system gives (the panel may change mode after a frame rate change: LTPO, heat): every 2 s. Another
+    // rate than before is measured anew from the screen's times.
+    void ask_period(nvn::VkContext* c, int64_t now) {
+        period_at_ = now;
         VkRefreshCycleDurationGOOGLE d{};
-        int64_t r = 0;
-        if (get && get(c->device, swap, &d) == VK_SUCCESS && d.refreshDuration >= 4'000'000 &&
-            d.refreshDuration <= 50'000'000)
-            r = static_cast<int64_t>(d.refreshDuration);
-        if (r != refresh_) {
-            if (r) NVN_LOG("present grid: the screen refreshes every %.2f ms (%.0f Hz)\n", r / 1e6, 1e9 / r);
-            refresh_ = r;
-            last_ = 0;
+        if (!get_refresh_ || get_refresh_(c->device, swap_, &d) != VK_SUCCESS || d.refreshDuration < 2'000'000 ||
+            d.refreshDuration > 50'000'000)
+            return;
+        const int64_t a = static_cast<int64_t>(d.refreshDuration);
+        if (!asked_ || std::llabs(a - asked_) > asked_ / 100) {
+            period_ = a;
+            ref_ = 0;
         }
+        asked_ = a;
     }
-    // The panel may change its own mode after a window frame rate change (LTPO, thermal): read its period again every
-    // 30 presents for 300, then every 600.
-    void requery(nvn::VkContext* c, VkSwapchainKHR swap) {
-        read_refresh(c, swap);
-        requery_at_ = presents_ + (presents_ < 300 ? 30 : 600);
+    // The grid's refresh nearest t (the newest refresh seen and the period)
+    int64_t on_grid(int64_t t) const {
+        const int64_t d = t - vsync_, p = period_;
+        return vsync_ + (d >= 0 ? (d + p / 2) / p : -((-d + p / 2) / p)) * p;
     }
-    // What the screen really did with the pictures we timed: move the grid by an eighth of how far each was off.
-    void drain(nvn::VkContext* c, VkSwapchainKHR swap) {
-        if (!get_past_) return;
-        uint32_t n = 0;
-        get_past_(c->device, swap, &n, nullptr);
-        n = std::min<uint32_t>(n, 16);
-        VkPastPresentationTimingGOOGLE past[16];
-        if (!n || get_past_(c->device, swap, &n, past) < 0) return;
-        for (uint32_t k = 0; k < n; k++) {
-            const Sent& s = sent_[(past[k].presentID >> 1) % kRing];
-            if (!(past[k].presentID & 0x80000000u) || s.id != past[k].presentID || !past[k].actualPresentTime) continue;
-            const int64_t err = static_cast<int64_t>(past[k].actualPresentTime) - s.desired;
-            if (std::llabs(err) < refresh_ && last_) last_ += err / 8;
+    // When the presents reached the screen: the newest is the grid's phase, the oldest and newest 2 s apart give the
+    // period; one of ours shown a refresh later than the others a second time within 30 s raises the margin.
+    void read_past(nvn::VkContext* c, int64_t now) {
+        past_at_ = now;
+        VkPastPresentationTimingGOOGLE t[16];
+        uint32_t n = 16;
+        const VkResult r = get_past_(c->device, swap_, &n, t);
+        if (r != VK_SUCCESS && r != VK_INCOMPLETE) return;
+        for (uint32_t i = 0; i < n; i++) {
+            const int64_t shown = static_cast<int64_t>(t[i].actualPresentTime);
+            if (shown <= 0 || shown > now || now - shown > 2'000'000'000) continue;
+            vsync_ = std::max(vsync_, shown);
+            if (asked_ > 0 && (!ref_ || shown < ref_)) {
+                ref_ = shown;
+            } else if (asked_ > 0 && shown - ref_ >= 2'000'000'000) {  // the refreshes between the two, counted
+                const int64_t k = (shown - ref_ + asked_ / 2) / asked_, m = k > 0 ? (shown - ref_ + k / 2) / k : 0;
+                if (m && std::llabs(m - asked_) <= asked_ / 100) {
+                    if (std::llabs(m - period_) > 20'000) NVN_LOG("present grid: the screen's refreshes come every %.4f ms\n", m / 1e6);
+                    period_ = m;
+                } else {
+                    ref_ = shown;  // (not that rate: measured anew)
+                }
+            }
+            const Sent& s = sent_[(t[i].presentID >> 1) % kRing];
+            if (!(t[i].presentID & 0x80000000u) || !(t[i].presentID & 1u) || s.id != t[i].presentID || !s.slot) continue;
+            // What a present reports is its slot's refresh plus what the display adds (some report every frame a whole
+            // refresh after its slot, steady all the same): late is against the least of the last 32 (shown - slot).
+            after_[n_after_++ % 32] = shown - s.slot;
+            int64_t base = INT64_MAX;
+            for (int a = 0; a < std::min(n_after_, 32); a++) base = std::min(base, after_[a]);
+            const bool late = n_after_ >= 8 && shown - s.slot > base + s.period / 2;
+            const bool again = late && last_late_ && now - last_late_ < 30'000'000'000;
+            if (late) last_late_ = now;
+            if (again && now - margin_at_ > 10'000'000'000 && margin_ && margin_ < 3 * s.period) {
+                last_late_ = 0;
+                margin_ = std::min<int64_t>(margin_ + 2'000'000, 3 * s.period);
+                NVN_LOG("present grid: a frame %.1f ms late, the margin is now %.1f ms\n", (shown - s.slot - base) / 1e6,
+                        margin_ / 1e6);
+            }
         }
     }
     // The game's frame rate as the window's: the highest it ran at in the last 5 s (a 60 <-> 30 switch every few
@@ -845,13 +996,19 @@ private:
         NVN_LOG("present grid: window frame rate %d fps%s\n", top_, r ? " (not taken)" : "");
         set_ = top_;
         set_for_ = w.native_window;
-        requery_at_ = presents_ + 30;  // the panel may switch within a few frames
+        period_at_ = 0;  // the panel may switch within a few frames: ask its period at the next present
     }
 
     VkSwapchainKHR swap_ = VK_NULL_HANDLE;
     PFN_vkGetPastPresentationTimingGOOGLE get_past_ = nullptr;
-    int64_t refresh_ = 0, last_ = 0, top_at_ = 0;
-    uint64_t presents_ = 0, requery_at_ = 30;
+    PFN_vkGetRefreshCycleDurationGOOGLE get_refresh_ = nullptr;
+    int64_t asked_ = 0, period_ = 0, period_at_ = 0, ref_ = 0, vsync_ = 0, past_at_ = 0;  // the screen's refreshes
+    int64_t margin_ = 0, margin_period_ = 0, margin_at_ = 0, last_late_ = 0;
+    int64_t after_[32]{};
+    int n_after_ = 0;
+    int64_t last_slot_ = 0, last_frame_slot_ = 0, run_since_ = 0, moved_at_ = 0, window_ = 2'000'000'000;  // the cadence
+    bool anew_ = false;
+    int64_t top_at_ = 0;
     uint32_t counter_ = 0;
     int top_ = 0, set_ = 0, logged_n_ = 0;
     void* set_for_ = nullptr;
@@ -863,8 +1020,17 @@ GridPacer g_grid_pacer;
 namespace {
 // The picture on screen: frame generation's pictures, then the real one (blit to a swapchain image and present). On
 // NvnSubmit after the pacing, or with asynchronous presentation on the Presenter thread (see nvn::present).
-void show(nvn::Window& w, nvn::Texture* t) {
+// source: what to read of t without the executor's lock (hold_present), let go of as this returns; nullptr: with the lock.
+// frame, done_at: whose picture it is and when NvnSubmit was done with it (frame_probe.h).
+void show(nvn::Window& w, nvn::Texture* t, const nvn::PresentSource* source, uint64_t frame,
+          std::chrono::steady_clock::time_point done_at) {
     using namespace nvn;
+    struct Release {
+        const PresentSource* source;
+        ~Release() {
+            if (source) release_present(*source);
+        }
+    } release{source};
     VkContext* c = vk();
     std::lock_guard present_lock(g_present_mutex);
     if (!w.swapchain) return;
@@ -877,7 +1043,19 @@ void show(nvn::Window& w, nvn::Texture* t) {
     PresentSlot& slot = g_presenter.slots[g_presenter.next];
     g_presenter.next = (g_presenter.next + 1) % kPresentSlots;
 
-    vkWaitForFences(c->device, 1, &slot.done, VK_TRUE, UINT64_MAX);  // el de hace kPresentSlots frames
+    probe::Timer show_timer(probe::kShow);
+    {
+        probe::Timer timer(probe::kShowFence);
+        vkWaitForFences(c->device, 1, &slot.done, VK_TRUE, UINT64_MAX);  // el de hace kPresentSlots frames
+    }
+    if (std::exchange(slot.stamped, false)) {
+        uint64_t s[2];
+        const uint64_t mask = probe::g_stamp_mask.load(std::memory_order_relaxed);
+        const double ns = c->props.limits.timestampPeriod;
+        if (vkGetQueryPoolResults(c->device, slot.stamps, 0, 2, sizeof s, s, sizeof s[0], VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+            probe::gpu_span(static_cast<uint64_t>(static_cast<double>(s[0] & mask) * ns),
+                            static_cast<uint64_t>(static_cast<double>(s[1] & mask) * ns), probe::kSpanPresent, slot.frame);
+    }
     FlashProbe& probe = g_probes[&slot - g_presenter.slots];
     // Las muestras de cualquier juego de present ya terminado, no solo las de este (el de hace kPresentSlots frames): el
     // del frame anterior suele estarlo ya, y así la traza cae 2 frames después del destello y no 4 (el 5-11 llegó tarde:
@@ -886,7 +1064,9 @@ void show(nvn::Window& w, nvn::Texture* t) {
         if (&g_probes[k] == &probe || vkGetFenceStatus(c->device, g_presenter.slots[k].done) == VK_SUCCESS)
             check_probe(g_probes[k]);
     uint32_t image = 0;
+    probe::Timer image_timer(probe::kShowImage);
     VkResult r = vkAcquireNextImageKHR(c->device, w.swapchain, UINT64_MAX, slot.acquired, VK_NULL_HANDLE, &image);
+    image_timer.stop();
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) {
         NVN_LOG("vkAcquireNextImageKHR: %s\n", vk_result_name(r));
         return;  // el fence sigue señalado (se reinicia después): este contexto no se queda esperando para siempre
@@ -895,11 +1075,32 @@ void show(nvn::Window& w, nvn::Texture* t) {
 
     // El blit lee la imagen de la textura: desde grabarlo hasta enviarlo, con el lock del ejecutor. Así, si el
     // juego la retira, se libera tras un envío del ejecutor posterior a este (va detrás en la cola).
-    std::unique_lock executor_lock(executor_mutex());
+    // (With source, no lock: the executor keeps what it names until this present is on the queue.)
+    std::unique_lock executor_lock(executor_mutex(), std::defer_lock);
+    const auto take_lock = [&] {
+        probe::Timer lock_timer(probe::kShowLock);
+        executor_lock.lock();
+    };
+    if (!source) take_lock();
+    probe::Timer record_timer(probe::kShowRecord);
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkResetCommandBuffer(slot.cmd, 0);
     vkBeginCommandBuffer(slot.cmd, &bi);
+    if (NVN_FLAG("perf_stats") && probe::g_stamp_mask.load(std::memory_order_relaxed)) {
+        if (!slot.stamps) {
+            VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+            qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+            qi.queryCount = 2;
+            if (vkCreateQueryPool(c->device, &qi, nullptr, &slot.stamps) != VK_SUCCESS) slot.stamps = VK_NULL_HANDLE;
+        }
+        slot.stamped = slot.stamps != VK_NULL_HANDLE;
+        slot.frame = frame;
+        if (slot.stamped) {
+            vkCmdResetQueryPool(slot.cmd, slot.stamps, 0, 2);
+            vkCmdWriteTimestamp(slot.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, slot.stamps, 0);
+        }
+    }
     {  // lo que pintaron los envíos anteriores (en vuelo, misma cola), visible para el blit
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
@@ -908,17 +1109,27 @@ void show(nvn::Window& w, nvn::Texture* t) {
                              &mb, 0, nullptr, 0, nullptr);
     }
     barrier(slot.cmd, w.images[image], VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    VkClearColorValue color{};
-    if (t && t->cleared) memcpy(color.float32, t->clear_color, sizeof color.float32);
+    bool direct = false;
+    if (source) {
+        VkExtent2D out;
+        VkOffset2D at;
+        picture_rect(w.extent, &out, &at);
+        direct = fsr::record_direct(slot.cmd, source->view, source->size, source->viewport, w.images[image], w.format, out, at, w.extent);
+        if (direct) probe::add(probe::kShowDirect, 0);
+        else take_lock();  // (a setting changed since: the old way)
+    }
     // Lo que el juego dibujó en la textura de la ventana, escalado a la pantalla; si aún no hay
     // imagen (no se ha dibujado nada), su último color de borrado.
-    if (!t || !blit_to_swapchain(*t, w.crop, w.images[image], w.format, w.extent, slot.cmd)) {
+    if (!direct && (!t || !blit_to_swapchain(*t, w.crop, w.images[image], w.format, w.extent, slot.cmd))) {
+        VkClearColorValue color{};
+        if (t && t->cleared) memcpy(color.float32, t->clear_color, sizeof color.float32);
         VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         vkCmdClearColorImage(slot.cmd, w.images[image], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &color, 1, &range);
     }
     if (t && NVN_FLAG("capture_flash")) record_probe(probe, slot.cmd, *t, w.crop);
     hud::record(slot.cmd, w.images[image], w.extent, w.format);  // FPS y gráfica, encima del frame
     barrier(slot.cmd, w.images[image], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+    if (slot.stamped) vkCmdWriteTimestamp(slot.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, slot.stamps, 1);
     vkEndCommandBuffer(slot.cmd);
 
     VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
@@ -934,7 +1145,10 @@ void show(nvn::Window& w, nvn::Texture* t) {
         std::lock_guard queue_lock(vk_queue_mutex());
         vkQueueSubmit(c->queue, 1, &si, slot.done);
     }
-    executor_lock.unlock();
+    if (executor_lock.owns_lock()) executor_lock.unlock();
+    record_timer.stop();
+    probe::add(probe::kShowToQueue, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                        std::chrono::steady_clock::now() - done_at).count()));
 
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     pi.waitSemaphoreCount = 1;
@@ -960,7 +1174,9 @@ void show(nvn::Window& w, nvn::Texture* t) {
         pi.pNext = &times;
     }
     {
-        std::lock_guard queue_lock(vk_queue_mutex());
+        probe::Timer timer(probe::kShowQueue);
+        vk_queue_mutex().lock_now();  // (after its own submit, above: slot.rendered)
+        std::lock_guard queue_lock(vk_queue_mutex(), std::adopt_lock);
         vkQueuePresentKHR(c->queue, &pi);
     }
     w.presented++;
@@ -976,13 +1192,17 @@ struct AsyncPresenter {
     std::condition_variable cv;
     nvn::Window* window = nullptr;
     nvn::Texture* texture = nullptr;
+    nvn::PresentSource source;
+    bool direct = false;  // (source: without the executor's lock)
+    uint64_t frame = 0;
+    std::chrono::steady_clock::time_point done_at{};
     bool busy = false, started = false;
 
     void wait_idle() {
         std::unique_lock lock(m);
         cv.wait(lock, [&] { return !busy; });
     }
-    void post(nvn::Window& w, nvn::Texture* t) {
+    void post(nvn::Window& w, nvn::Texture* t, const nvn::PresentSource* from, uint64_t number) {
         std::lock_guard lock(m);
         if (!started) {
             started = true;
@@ -990,6 +1210,10 @@ struct AsyncPresenter {
         }
         window = &w;
         texture = t;
+        direct = from != nullptr;
+        if (from) source = *from;
+        frame = number;
+        done_at = std::chrono::steady_clock::now();
         busy = true;
         cv.notify_all();
     }
@@ -1001,8 +1225,12 @@ struct AsyncPresenter {
             cv.wait(lock, [&] { return window != nullptr; });
             nvn::Window* w = std::exchange(window, nullptr);
             nvn::Texture* t = texture;
+            const nvn::PresentSource from = source;
+            const bool held = direct;
+            const uint64_t number = frame;
+            const auto at = done_at;
             lock.unlock();
-            show(*w, t);
+            show(*w, t, held ? &from : nullptr, number, at);
             lock.lock();
             busy = false;
             cv.notify_all();
@@ -1015,7 +1243,10 @@ AsyncPresenter g_presenter_thread;
 void nvn::present(Window& w, int index) {
     VkContext* c = vk();
     if (!c || index < 0 || index >= static_cast<int>(w.textures.size())) return;
-    g_presenter_thread.wait_idle();  // (the last frame's present, with asynchronous presentation: done first)
+    {
+        probe::Timer timer(probe::kPresenterBusy);
+        g_presenter_thread.wait_idle();  // (the last frame's present, with asynchronous presentation: done first)
+    }
     Texture* t = nullptr;
     {
         std::lock_guard present_lock(g_present_mutex);
@@ -1048,12 +1279,29 @@ void nvn::present(Window& w, int index) {
                     cap ? " (límite del menú)" : "");
             logged_period = period_ns;
         }
+        // Above 60 (experimental): the step the game takes, a few times, to see that it goes at its speed (a step
+        // under one 60 Hz frame) rather than faster (a step held at one frame: everything would run fast)
+        if (cap > 60) {
+            static int told = 0;
+            static clock::time_point last_told{};
+            if (told < 6 && clock::now() - last_told > std::chrono::seconds(5))
+                if (const GameClock* gc = game_clock()) {
+                    told++;
+                    last_told = clock::now();
+                    NVN_LOG("above 60: limit %d, the game's step %.2f frames of 60 Hz (%.1f ms a loop)%s\n", cap,
+                            gc->dt * 60.0f, gc->frame_ms,
+                            gc->dt * 60.0f > 0.98f ? ": held at one frame, the game may run fast" : ": its own speed");
+                }
+        }
         const auto period = std::chrono::nanoseconds(period_ns);
         // Con frames de más de 20 ms se despierta 2 ms antes (FIFO pone el resto). A 60, en `next`: un frame de menos de
         // 16,7 ms le cuenta al juego como uno entero y lo aceleraría un poco.
         const auto early = std::chrono::milliseconds(period_ns > 20'000'000 ? 2 : 0);
         auto now = clock::now();
-        if (now < next - early) std::this_thread::sleep_until(next - early);
+        if (now < next - early) {
+            probe::Timer timer(probe::kPace);
+            std::this_thread::sleep_until(next - early);
+        }
         next = std::max(next + period, clock::now() + period / 2);
     }
     if (!w.swapchain) {  // sin ventana (en segundo plano): el juego sigue a su ritmo, sin presentar
@@ -1062,12 +1310,20 @@ void nvn::present(Window& w, int index) {
         return;
     }
     if (NVN_FLAG("async_present")) {
-        g_presenter_thread.post(w, t);
+        // Without the executor's lock when it can (hold_present; <data>/no_direct_present, live: with it, as before). Frame
+        // generation and the flash detector read the texture themselves: with it.
+        PresentSource source;
+        const bool direct = t && !NVN_FLAG("no_direct_present") && !NVN_FLAG("lsfg") && !NVN_FLAG("capture_flash") &&
+                            hold_present(*t, w.crop, w.format, w.extent, &source);
+        g_presenter_thread.post(w, t, direct ? &source : nullptr, frame_number());
     } else {
-        show(w, t);
+        show(w, t, nullptr, frame_number(), std::chrono::steady_clock::now());
     }
     {
+        probe::Timer lock_timer(probe::kFrameLock);
         std::lock_guard executor_lock(executor_mutex());  // el frame del ejecutor y sus volcados
+        lock_timer.stop();
+        probe::Timer timer(probe::kFrameEnd);
         debug_dump_frame(t);
         next_frame();
     }

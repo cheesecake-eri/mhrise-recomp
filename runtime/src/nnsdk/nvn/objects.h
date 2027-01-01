@@ -49,6 +49,11 @@ struct TextureDesc {
 static_assert(sizeof(TextureDesc) <= 96);
 
 constexpr int kTextureFlagDisplay = 0x1, kTextureFlagImage = 0x4, kTextureFlagLinear = 0x10;
+// LINEAR_RENDER_TARGET: a render target stored pitch-linear (rows at the builder's stride, or the width aligned to 128
+// bytes), like LINEAR. MH Rise's album decodes a saved photo's JPEG into such a 174x174 / 960x960 target and draws it;
+// as block-linear, its rows came out as noise. <data>/no_linear_rt (at start): block-linear as before.
+constexpr int kTextureFlagLinearRenderTarget = 0x40;
+bool texture_linear(int flags);
 constexpr int kTarget1D = 0, kTarget2D = 1, kTarget3D = 2, kTarget1DArray = 3, kTarget2DArray = 4,
               kTarget2DMultisample = 5, kTarget2DMultisampleArray = 6, kTargetRectangle = 7, kTargetCube = 8,
               kTargetCubeArray = 9, kTargetBuffer = 10;
@@ -95,11 +100,16 @@ struct Texture {
     uint64_t gpu_write_frame = 0;  // last executor frame the GPU wrote it (any way)
     uint64_t used_frame = 0;       // last executor frame anything asked for its image (memory_saver)
     uint32_t returned = 0;         // times its level 0 went back to its memory (linear: the CPU reads it, executor.cpp)
+    // A rare target that went back to its memory (executor.cpp, return_linear_textures): the print of that memory then,
+    // and the frame it was last looked at. What the CPU writes there later (the album loading a photo into it) goes up
+    // into the image (rows_from_cpu).
+    uint64_t rows_hash = 0, rows_checked_frame = 0;
     bool rt_recurring = false;
     bool storage_image = false;  // la imagen se creó con STORAGE: se puede enlazar como imagen (ejecutor)
     bool uploaded = false;
     uint64_t content_hash = 0;   // de su memoria al subirla: si cambia, el juego la ha reescrito
     uint64_t checked_frame = ~uint64_t{0};
+    uint8_t unchanged_checks = 0;  // ejecutor: revisiones seguidas de su huella sin cambios (cpu_texture_changed)
     float clear_color[4] = {};  // último ClearColor (para presentar antes de tener render real)
     bool cleared = false;
     // Ejecutor: la última vista muestreada (válida si view_memo_serial == serial).

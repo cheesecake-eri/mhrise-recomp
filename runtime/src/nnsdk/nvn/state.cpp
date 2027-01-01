@@ -187,6 +187,11 @@ void nvnMultisampleStateSetDefaults(MultisampleState* s) {
 void nvnMultisampleStateSetMultisampleEnable(MultisampleState* s, bool e) { s->enable = e; }
 void nvnMultisampleStateSetSamples(MultisampleState* s, int samples) { s->samples = samples; }
 void nvnMultisampleStateSetAlphaToCoverageEnable(MultisampleState* s, bool e) { s->alpha_to_coverage = e; }
+// Programmable sample positions (MH Rise turns them on for its MSAA passes, 16 positions): no Vulkan feature on the
+// phones this runs on (VK_EXT_sample_locations is desktop-only), and the passes keep the standard positions. Taken and
+// dropped, so they stop showing as stubs.
+void nvnMultisampleStateSetSampleLocationsEnable(MultisampleState*, bool) {}
+void nvnMultisampleStateSetSampleLocations(MultisampleState*, int, int, const float*) {}
 
 // --- Vértices ---
 void nvnVertexAttribStateSetDefaults(VertexAttribState* s) { *s = {}; }
@@ -239,6 +244,8 @@ NVN_PROC(nvnMultisampleStateSetDefaults);
 NVN_PROC(nvnMultisampleStateSetMultisampleEnable);
 NVN_PROC(nvnMultisampleStateSetSamples);
 NVN_PROC(nvnMultisampleStateSetAlphaToCoverageEnable);
+NVN_PROC(nvnMultisampleStateSetSampleLocationsEnable);
+NVN_PROC(nvnMultisampleStateSetSampleLocations);
 NVN_PROC(nvnVertexAttribStateSetDefaults);
 NVN_PROC(nvnVertexAttribStateSetFormat);
 NVN_PROC(nvnVertexAttribStateSetStreamIndex);

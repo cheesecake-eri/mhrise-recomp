@@ -44,7 +44,7 @@ final class BugReport {
             File out = new File(ZIP);
             String result;
             try (ZipOutputStream zip = new ZipOutputStream(new FileOutputStream(out))) {
-                for (String name : new String[] {"log.txt", Ini.NAME, "game_settings.txt", "rutas.txt", "integer_textures.txt"})
+                for (String name : new String[] {"log.txt", "log_prev.txt", Ini.NAME, "game_settings.txt", "rutas.txt", "integer_textures.txt"})
                     if (folder != null) add(zip, new File(folder, name), name);
                 File[] dumps = new File(DUMPS).listFiles();
                 if (dumps != null)

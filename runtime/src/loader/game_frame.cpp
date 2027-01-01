@@ -4,18 +4,21 @@
 // System.Single, the same way a script's call goes. The game puts its 16:9 back as it updates the camera, so it is set
 // after that, in BeginRendering, every frame; and back to 16:9 once when the aspect ratio returns to it.
 //
-// Rise's field of view is across the width: a wider shape alone keeps the width and cuts the height. So the field of
-// view is widened as much as the shape (tan of its half angle times the shape over 16:9), and the picture keeps the
-// game's height with more at the sides. The game's own value is the base each frame; when it didn't set one since
+// Rise's field of view is across the width: a wider shape alone keeps the width and cuts the height (with the game's
+// window widened too: game_window.cpp). So the field of view is widened as much as the shape (tan of its half angle
+// times the shape over 16:9), and the picture keeps the game's height with more at the sides. The game's own value is the base each frame; when it didn't set one since
 // ours, the base stays the one before.
 
 #include "loader/game_frame.h"
 
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
+#include <string>
+#include <utility>
 
 #include "loader/game_window.h"
 #include "loader/imports.h"
@@ -31,7 +34,6 @@ constexpr float kGameAspect = 16.0f / 9.0f;
 const Module* g_main = nullptr;
 std::unique_ptr<rise::Tdb> g_tdb;
 bool g_hooked = false;                 // (BeginRendering's entry is ours)
-void (*g_begin_rendering)(void*) = nullptr;
 
 struct Camera {
     bool tried = false, ok = false, applied = false;
@@ -164,11 +166,17 @@ void widen_fov(uintptr_t context, uintptr_t camera, float factor) {
 void update_camera(uintptr_t context) {
     if (!g_camera.tried) resolve_camera();
     if (!g_camera.ok) return;
-    // The game renders at the picture's shape itself when it took the aspect ratio as its screen (nnsdk/oe.cpp): then
-    // its frame isn't stretched and its camera is its own. Only a 16:9 frame stretched wider needs the camera's shape.
+    // Two ways to a wider picture: the game rendering at that shape itself (its window patched: game_window.cpp), or its
+    // 16:9 frame stretched wider. Only the second needs the camera's shape set (the game's own follows its window). Both
+    // need the field of view widened: Rise's is across the width, so with the window alone a wider frame kept the same
+    // view across and lost some of it up and down (the picture looked shorter, not wider). Widened by the shape over
+    // 16:9, the height of the view stays the game's and the sides show more.
     const float shape = g_camera.picture_aspect();
     const float stretch = shape / g_camera.output_aspect();
-    const bool wide = shape > 0.5f && shape < 6.0f && std::fabs(stretch - 1.0f) > 0.01f;
+    const bool sane = shape > 0.5f && shape < 6.0f;
+    const bool stretched = sane && std::fabs(stretch - 1.0f) > 0.01f;
+    const float factor = sane ? shape / kGameAspect : 1.0f;
+    const bool wide = std::fabs(factor - 1.0f) > 0.01f;
     if (!wide && !g_camera.applied) {
         if (std::fabs(shape / kGameAspect - 1.0f) <= 0.01f && g_frames++ % 300 != 0) return;  // (16:9: now and then)
         if (std::fabs(shape / kGameAspect - 1.0f) > 0.01f && ++g_frames % 300 != 1) return;
@@ -190,46 +198,70 @@ void update_camera(uintptr_t context) {
         if (!told) printf("[wide] no main camera yet (scene %#lx, view %#lx)\n", scene, view), told = true;
         return;
     }
-    const float aspect = wide ? shape : kGameAspect;
+    // (the camera's shape: the stretched frame's, else the game's own frame's, which is its window's)
+    const float aspect = stretched ? shape : wide ? g_camera.output_aspect() : kGameAspect;
     const uintptr_t boxed = box_single(context, aspect);
     if (!boxed || !invoke(context, g_camera.set_aspect, camera, &boxed, 1)) {
         static bool told = false;
         if (!told) printf("[wide] the camera's set_AspectRatio failed (%s)\n", boxed ? "the game threw" : "no box"), told = true;
         return;
     }
-    widen_fov(context, camera, wide ? stretch : 1.0f);
+    widen_fov(context, camera, wide ? factor : 1.0f);
     if (wide) log_projection(context, camera, shape);
     if (g_camera.applied != wide) printf("[wide] camera at %.3f, field of view %.2f (the game's %.2f)\n", aspect, g_camera.our_fov, g_camera.base_fov);
     g_camera.applied = wide;
 }
 
-// BeginRendering, then ours
-void after_begin_rendering(void* instance) {
-    g_begin_rendering(instance);
+// The application's entries the camera is set after. BeginRendering alone was too late for the field of view: the
+// projection read back there was the widened one (at 21:9: across 0.9191, down 2.1445, the height of 16:9's view), but
+// the frame was drawn with the game's (the picture kept 16:9's view across and lost some up and down). The renderer takes the camera before
+// that, after the scripts have set it; so it's also set right after the behaviours' late update and the camera
+// entries, whichever of these this build has (each once per frame; setting it again with nothing changed in between
+// is a no-op: widen_fov keeps the game's base). The names found are logged once.
+constexpr const char* kCameraEntries[] = {"LateUpdateBehavior", "UpdateCamera", "PrepareRendering", "BeginRendering"};
+constexpr size_t kCameraEntryCount = sizeof kCameraEntries / sizeof kCameraEntries[0];
+void (*g_entry_original[kCameraEntryCount])(void*) = {};
+
+template <size_t N>
+void after_entry(void* instance) {
+    g_entry_original[N](instance);
     if (const uintptr_t context = vm_context()) update_camera(context);
 }
+template <size_t... N>
+constexpr auto make_wrappers(std::index_sequence<N...>) {
+    return std::array<void (*)(void*), sizeof...(N)>{after_entry<N>...};
+}
+constexpr auto kEntryWrappers = make_wrappers(std::make_index_sequence<kCameraEntryCount>{});
 
-// Puts after_begin_rendering in BeginRendering's slot (once via.Application exists: from the first frame)
+// Puts after_entry in the slots of the entries above (once via.Application exists: from the first frame)
 void hook_begin_rendering() {
     g_hooked = true;
     const uintptr_t app_slot = *reinterpret_cast<const uintptr_t*>(g_main->addr(rise::build::kApplicationSlot));
     const uintptr_t app = app_slot ? *reinterpret_cast<const uintptr_t*>(app_slot) : 0;
     const uintptr_t ro = g_main->addr(g_main->seg_off[1]), ro_end = ro + g_main->seg_size[1];
-    static const char kName[] = "BeginRendering";
+    std::string all, hooked;
     for (size_t i = 0; app && i < rise::build::kEntryCount; i++) {
         const uintptr_t row = app + rise::build::kEntryRows + rise::build::kEntryStride * i;
         const uintptr_t name = *reinterpret_cast<const uintptr_t*>(row);
-        if (name < ro || name + sizeof kName > ro_end || memcmp(reinterpret_cast<const void*>(name), kName, sizeof kName) != 0)
-            continue;
-        auto* slot = reinterpret_cast<void (**)(void*)>(row - 16);
-        const uintptr_t function = reinterpret_cast<uintptr_t>(*slot);
-        if (!function) break;
-        g_begin_rendering = *slot;
-        *slot = after_begin_rendering;
-        printf("[game] following BeginRendering (entry %zu)\n", i);
-        return;
+        if (name < ro || name >= ro_end) continue;
+        const char* text = reinterpret_cast<const char*>(name);
+        const size_t length = strnlen(text, std::min<size_t>(64, ro_end - name));
+        if (length == 0 || length == 64) continue;
+        all += all.empty() ? "" : " ", all.append(text, length);
+        for (size_t k = 0; k < kCameraEntryCount; k++) {
+            if (g_entry_original[k] || strlen(kCameraEntries[k]) != length || memcmp(text, kCameraEntries[k], length) != 0)
+                continue;
+            auto* slot = reinterpret_cast<void (**)(void*)>(row - 16);
+            if (!*slot) break;
+            g_entry_original[k] = *slot;
+            *slot = kEntryWrappers[k];
+            hooked += hooked.empty() ? "" : ", ", hooked += kCameraEntries[k];
+            hooked += " (" + std::to_string(i) + ")";
+        }
     }
-    printf("[game] BeginRendering not found: the aspect ratio stretches the picture\n");
+    printf("[game] the application's entries: %s\n", all.c_str());
+    if (hooked.empty()) printf("[game] no camera entry found: the aspect ratio stretches the picture\n");
+    else printf("[game] the camera is set after: %s\n", hooked.c_str());
 }
 
 }  // namespace

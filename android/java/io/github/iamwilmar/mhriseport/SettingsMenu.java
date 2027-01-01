@@ -191,22 +191,6 @@ final class SettingsMenu {
         }
     }
 
-    // mhr.ini hud_probe_tail = "skip,count" (see docs/hud-probe.md)
-    private int tailValue(int index) {
-        String v = ini.get("hud_probe_tail");
-        if (v == null) return 0;
-        try {
-            return Integer.parseInt(v.split(",")[index].trim());
-        } catch (NumberFormatException | ArrayIndexOutOfBoundsException e) {
-            return 0;
-        }
-    }
-
-    private void setTail(int skip, int count) {
-        ini.set("hud_probe_hide", null);  // (the older absolute setting: it would keep hiding its draws)
-        ini.set("hud_probe_tail", count <= 0 ? null : skip + "," + count);
-    }
-
     private HudLayout hudLayout;
 
     private void buildDisplay() {
@@ -269,26 +253,20 @@ final class SettingsMenu {
                         "resolution_648", "resolution_720"});
         exclusive(tr("Aspect ratio", "宽高比"),
                 tr("The shape of the picture on your screen. 16:9 is the game's own, with black bars at the sides on a long "
-                        + "phone. With Render at the chosen shape on, the others draw the game at that shape: 21:9 or Stretch on "
+                        + "phone. The others draw the game at that shape, wider in 3D: 21:9 or Stretch on "
                         + "a long phone shows more of the world at the sides, with the HUD and menus at their own shape, from the "
-                        + "game's next start (until then the picture is widened from 16:9 in the village and quests). With it "
-                        + "off, the game's 16:9 picture is stretched to that shape.", "默认 16:9，长屏两侧留黑。开启“按所选比例渲染”时，其他选项按该比例绘制游戏：21:9 或铺满屏幕可看到更宽的视野，HUD 与菜单保持原有比例并贴靠各自一侧，下次启动生效（在此之前，村庄或任务中的 16:9 画面会被加宽）。关闭时，游戏的 16:9 画面被拉伸至该比例。"),
+                        + "game's next start (until then the picture is widened from 16:9 in the village and quests). HUD "
+                        + "shape below sets the HUD.", "默认 16:9，长屏两侧留黑。开启“按所选比例渲染”时，其他选项按该比例绘制游戏：21:9 或铺满屏幕可看到更宽的视野，HUD 与菜单保持原有比例并贴靠各自一侧，下次启动生效（在此之前，村庄或任务中的 16:9 画面会被加宽）。关闭时，游戏的 16:9 画面被拉伸至该比例。"),
                 new String[] {tr("Default (16:9)", "默认（16:9）"), tr("Force 4:3", "强制 4:3"), tr("Force 21:9", "强制 21:9"), tr("Force 16:10", "强制 16:10"), tr("Stretch to screen", "铺满屏幕")},
                 new String[] {null, "aspect_4_3", "aspect_21_9", "aspect_16_10", "aspect_stretch"});
-        flag(tr("Render at the chosen shape", "按所选比例渲染"),
-                tr("On: with an aspect ratio other than 16:9 the game renders at that shape itself, with more of the world at "
-                        + "the sides (and HUD shape below applies). Off: the game is left as it is and draws its own 16:9 "
-                        + "picture, which is stretched to the chosen shape (Stretch fills the screen), HUD included. Takes "
-                        + "effect on the next start.",
-                        "开启：选择 16:9 以外的宽高比时，游戏直接按该比例渲染，两侧可见更多场景（下方的 HUD 形状生效）。"
-                        + "关闭：不修改游戏，游戏仍绘制 16:9 画面，再连同 HUD 拉伸至所选比例（铺满屏幕则填满）。下次启动生效。"),
-                "no_native_aspect", true);
+        // A shape other than 16:9 is always drawn by the game itself, wider in 3D. The old switch that stretched the 16:9
+        // picture instead (Render at the chosen shape off) is cleared once, so nobody is left on it without a row to undo it.
+        if (has("no_native_aspect")) put("no_native_aspect", false);
         exclusive(tr("HUD shape", "HUD 形状"),
-                tr("How the game fills an aspect ratio other than 16:9. Original: the game renders at that shape and shows more "
-                        + "of the world at the sides, with the HUD and menus at their own shape. Stretched: the game's 16:9 picture "
-                        + "and its HUD are stretched out to the edges together. Takes effect on the next start.",
-                        "使用 16:9 以外的宽高比时游戏如何填满画面。原始比例：游戏按该比例渲染，两侧可见更多场景，HUD 与菜单保持原有比例。"
-                        + "拉伸：游戏的 16:9 画面连同 HUD 一起拉伸至边缘。下次启动生效。"),
+                tr("The HUD over a wider aspect ratio (the 3D is wider either way). Original: the game's HUD at its own size, "
+                        + "pinned to the screen's edges. Stretched: the HUD widened as a 16:9 HUD stretched to the screen "
+                        + "would be. Changes at once.",
+                        "宽高比更宽时的 HUD（3D 画面始终加宽）。原始比例：HUD 保持原尺寸，贴靠屏幕边缘。拉伸：HUD 像 16:9 画面拉伸到全屏那样加宽。立即生效。"),
                 new String[] {tr("Original", "原始比例"), tr("Stretched", "拉伸")},
                 new String[] {null, "hud_stretch"});
         flag(tr("Expand into the cutout", "使用摄像头挖孔区域"),
@@ -328,10 +306,13 @@ final class SettingsMenu {
                         "GPU 来不及完成一帧时逐级降低分辨率，有余力时再升高。标准：最低为基础分辨率的 73%，从满分辨率开始。宽范围：最低为一半，每次加载后从低分辨率开始，GPU 跟得上时逐步升高（适合停在 73% 的弱机）。关闭：固定为基础分辨率。立即生效。"),
                 new String[] {tr("Standard (73-100 %)", "标准（73-100%）"), tr("Wide (50-100 %)", "宽范围（50-100%）"), tr("Off", "关")},
                 new String[] {null, "dynres_wide", "no_dynamic_resolution"});
-        flag(tr("FSR upscaling", "FSR 超分辨率"),
-                tr("AMD FSR 1 takes the 720p picture to the screen sharper than a plain scale. Off: linear scaling, a "
-                        + "little cheaper.", "使用 AMD FSR 1 将 720p 画面放大至屏幕。关闭后采用开销较低的线性缩放。"),
-                "no_fsr", true);
+        exclusive(tr("Upscaler", "超分辨率"),
+                tr("How the 720p picture is taken to the screen. FSR 1 (AMD): two passes, the sharpest. SGSR 1 (Qualcomm's "
+                        + "Snapdragon Game Super Resolution): one pass straight to the screen, lighter on the GPU, on any "
+                        + "phone. Linear: a plain scale, the cheapest. Applies at once.",
+                        "画面放大至屏幕的方式。FSR 1（AMD）：两次处理，最清晰。SGSR 1（高通骁龙游戏超分）：一次处理直接输出到屏幕，GPU 开销更低，适用于所有手机。"
+                        + "线性：普通缩放，开销最低。立即生效。"),
+                new String[] {"FSR 1", "SGSR 1", tr("Linear", "线性")}, new String[] {null, "sgsr", "no_fsr"});
         choice(tr("Picture filter", "画面滤镜"),
                 tr("A look over the whole picture. Balanced: a little sharper and livelier. Sharpen: detail only. "
                         + "Clarity: local contrast for the game's soft look. Vivid: stronger colour. Cinematic: soft "
@@ -365,19 +346,31 @@ final class SettingsMenu {
                 }, v -> ini.set("filter_strength", v == 1 ? null : v == 0 ? "35" : "100"));
 
         header(tr("Picture", "图像"));
-        final String[] caps = {null, "fps_20", "fps_25", "fps_40", "fps_45", "60fps"};
+        final String[] caps = {null, "fps_20", "fps_25", "fps_40", "fps_45", "60fps", "fps_90", "fps_120"};
         choice(tr("FPS limit", "帧率上限"),
                 tr("The game measures how long each frame takes, so between 20 and 60 fps it runs at its normal speed: "
                         + "fewer fps save GPU, heat and battery with no slow motion. 30 is the game's own (loading screens "
                         + "always ask for 60). 40 is even on 120 Hz screens; on a 60 Hz one, 40 and 45 judder a little. "
-                        + "Applies at once.", "20 至 60 帧之间游戏保持正常速度。限制帧率可降低功耗与发热。游戏默认 30 帧，加载画面请求 60 帧。40 帧适合 120 Hz 屏，在 60 Hz 屏上 40 和 45 帧可能轻微抖动。立即生效。"),
-                new String[] {tr("30 (the game's)", "30（游戏默认）"), "20", "25", "40", "45", "60"}, () -> {
+                        + "90 and 120 are experimental, above anything the Switch ran: for 90 and 120 Hz screens "
+                        + "with a GPU to spare; if the game seems to run too fast, go back to 60. Applies at once.",
+                        "20 至 60 帧之间游戏保持正常速度。限制帧率可降低功耗与发热。游戏默认 30 帧，加载画面请求 60 帧。40 帧适合 120 Hz 屏，在 60 Hz 屏上 40 和 45 帧可能轻微抖动。"
+                        + "90 和 120 帧为实验性选项，超出 Switch 原有上限，适合 90/120 Hz 屏且 GPU 有余量的设备；若游戏速度变快，请改回 60。立即生效。"),
+                new String[] {tr("30 (the game's)", "30（游戏默认）"), "20", "25", "40", "45", "60", tr("90 (experimental)", "90（实验性）"),
+                        tr("120 (experimental)", "120（实验性）")}, () -> {
                     for (int i = caps.length - 1; i > 0; i--)
                         if (has(caps[i])) return i;
                     return 0;
                 }, v -> {
                     for (int i = 1; i < caps.length; i++) put(caps[i], i == v);
                 });
+        flag(tr("Even frame pacing", "均匀帧间隔"),
+                tr("When the FPS limit fits the screen's refresh rate evenly (30 on 60 Hz, 30 or 40 or 60 on 120 Hz), each "
+                        + "frame is given its own screen refresh to appear on, so all of them stay on screen equally long. "
+                        + "Without it, 30 fps can show frames for 16 and 50 ms in turn, which feels like stutter even at a "
+                        + "steady 30. Costs up to one frame of extra input delay. On by default. Applies at once.",
+                        "当帧率上限能整除屏幕刷新率时（60 Hz 下 30 帧，120 Hz 下 30、40 或 60 帧），为每帧指定显示的刷新时刻，使每帧停留时间相同。"
+                        + "关闭后 30 帧可能交替显示 16 和 50 毫秒，即使稳定 30 帧也会感觉卡顿。最多增加一帧输入延迟。默认开启，立即生效。"),
+                "no_present_grid", true);
         flag(tr("FPS counter", "帧率计数器"), tr("The fps number on the screen.", "在屏幕上显示帧率。"), "no_fps",
                 true);
         choice(tr("Overlay position", "悬浮窗位置"), tr("Where the counter and the box sit on the screen. Applies at once.", "帧率与指标框在屏幕上的位置。立即生效。"),
@@ -411,10 +404,13 @@ final class SettingsMenu {
         flag(tr("GPU usage", "GPU 占用率"), tr("How busy the GPU is. Only where the phone lets apps read it (many Adreno and MediaTek "
                 + "phones do; the others show N/A).", "GPU 的繁忙程度。许多 Adreno 和联发科设备允许读取；无法读取时显示 N/A。"), "no_hud_gpu", true);
         flag(tr("Memory", "内存"), tr("The game's own RAM, then the phone's used / total.", "显示游戏内存，以及设备已用和总内存。"), "no_hud_ram", true);
-        flag(tr("Heat", "发热"), tr("How close the phone is to slowing itself down from heat (Android's own measure, Android 12 and "
-                + "later): at 100 % it throttles hard. Yellow from 80 %, red from 95 %.", "Android 12 及以上显示系统热压力。80% 起为黄色，95% 起为红色，达到 100% 时会明显降频。"), "no_hud_heat", true);
-        flag(tr("Shaders building", "正在编译着色器"), tr("Pipelines being made in the background right now. Above 0, a new effect or area is "
-                + "being prepared: short hitches then are that.", "正在后台构建的管线数量。大于零时正在准备新区域或特效，可能出现短暂停顿。"), "no_hud_shaders", true);
+        flag(tr("Temperature", "温度"), tr("The chip's temperature (its hottest CPU or GPU sensor), as Peanuts Native shows it: yellow "
+                + "from 70 °C, red from 80. Phones that hide those sensors show the battery's (TEMP … BATT: yellow from 42, red from "
+                + "46), and failing that how close the phone is to slowing itself down from heat (HEAT, Android 12 and later).",
+                "芯片温度（CPU 或 GPU 最热的传感器），与 Peanuts Native 相同：70 °C 起为黄色，80 °C 起为红色。无法读取这些传感器的设备显示电池温度"
+                + "（TEMP … BATT：42 °C 起黄色，46 °C 起红色），再不行则显示系统热压力（HEAT，Android 12 及以上）。"), "no_hud_heat", true);
+        flag(tr("Shaders building", "正在编译着色器"), tr("Pipelines being made in the background, shown only while there are some: a new effect or "
+                + "area is being prepared, and short hitches then are that.", "仅在后台构建管线时显示其数量：表示正在准备新区域或特效，此时可能出现短暂停顿。"), "no_hud_shaders", true);
     }
 
     private void buildGraphics() {
@@ -609,22 +605,63 @@ final class SettingsMenu {
         }
         File dll = Drivers.losslessDll(activity);
         File builtin = new File(folder, "fg_builtin");
-        boolean own = !dll.isFile() || builtin.exists();
+        // MAKO-FG (experimental, lsfg/mako.cpp): the player's own copy of the released model in <game folder>/mako
+        File makoFlag = new File(folder, "fg_mako");
+        // LSFG 4.0 (lsfg/chain40.cpp): Lossless Scaling's newer model, in the Lossless.dll of Lossless Scaling 4.0
+        File lsfg40 = new File(folder, "lsfg_model_40");
+        boolean makoFiles = false;
+        for (File m : new File[] {new File(folder, "mako"), new File(folder, "mako/model")})
+            makoFiles |= new File(m, "weights.bin").isFile() && new File(m, "transport.spv").isFile();
+        boolean mako = makoFiles && makoFlag.exists();
+        boolean own = !dll.isFile() || builtin.exists() || mako;
+        boolean four = !own && lsfg40.exists();
         header(tr("Frame generation", "帧生成"));
         note(tr("Shows about twice the game's fps (30 → 60) by making a picture between each two of the game's. With your own "
                 + "Lossless.dll (from Lossless Scaling on Steam, Windows: in the program's folder; not included with the "
                 + "app) it can use Lossless Scaling's; otherwise the port's own.", "在相邻两帧之间生成中间帧，例如将 30 帧提升至 60 帧。可用内置算法，也可从自己的 Windows 版 Lossless Scaling 程序目录导入 Lossless.dll。"));
         toggle(tr("Frame generation", "帧生成"), tr("On or off while you play.", "游戏中可随时开关。"),
                 () -> has("lsfg") ? 1 : 0, v -> ini.set("lsfg", v != 0 ? "1" : "0"));
-        if (dll.isFile()) {
-            String[] kinds = {"Lossless Scaling", tr("Built-in", "内置")};
-            String size = String.format(java.util.Locale.ROOT, "%.1f MB", dll.length() / 1048576.0);
-            pick(tr("Generator", "帧生成算法"), tr("Lossless Scaling: sharper, heavier on the GPU (Lossless.dll, ", "Lossless Scaling 画质更清晰，GPU 开销也更大（Lossless.dll，") + size + tr("). Built-in: lighter, "
-                    + "runs on any GPU. Takes effect the next time the game starts.", "）。内置算法较轻量，适用于各种 GPU。下次启动生效。"), kinds, own ? 1 : 0, k -> {
-                if (k == 0) Drivers.deleteTree(builtin);
-                else builtin.mkdirs();
+        if (dll.isFile() || makoFiles) {
+            // The choices there are: Lossless Scaling with a Lossless.dll, the built-in one always, MAKO-FG with its files
+            java.util.List<String> kinds = new java.util.ArrayList<>();
+            java.util.List<Integer> ids = new java.util.ArrayList<>();  // 0 Lossless Scaling 3.1, 1 built-in, 2 MAKO-FG, 3 LSFG 4.0
+            if (dll.isFile()) {
+                kinds.add("Lossless Scaling 3.1"); ids.add(0);
+                kinds.add(tr("Lossless Scaling 4.0 (experimental)", "Lossless Scaling 4.0（实验性）")); ids.add(3);
+            }
+            kinds.add(tr("Built-in", "内置")); ids.add(1);
+            if (makoFiles) { kinds.add(tr("MAKO-FG (experimental)", "MAKO-FG（实验性）")); ids.add(2); }
+            int current = ids.indexOf(mako ? 2 : own ? 1 : four ? 3 : 0);
+            String help = "";
+            if (dll.isFile())
+                help += tr("Lossless Scaling: sharper, heavier on the GPU (Lossless.dll, ", "Lossless Scaling 画质更清晰，GPU 开销也更大（Lossless.dll，")
+                        + String.format(java.util.Locale.ROOT, "%.1f MB", dll.length() / 1048576.0) + tr("). ", "）。");
+            if (dll.isFile())
+                help += tr("Lossless Scaling 4.0: its newer model, steadier in motion and heavier still; needs the Lossless.dll of "
+                        + "Lossless Scaling 4.0 or later (its default Steam branch). If the DLL doesn't have it or the GPU can't "
+                        + "run it, 3.1 is used. ", "Lossless Scaling 4.0：新版模型，运动画面更稳定，GPU 开销更大；需要 Lossless Scaling 4.0 "
+                        + "或更新版本（Steam 默认分支）的 Lossless.dll。DLL 不含此模型或 GPU 无法运行时改用 3.1。");
+            help += tr("Built-in: lighter, runs on any GPU. ", "内置算法较轻量，适用于各种 GPU。");
+            if (makoFiles)
+                help += tr("MAKO-FG: a learned blend with Bloodframe's motion search, tried on few phones (if it can't run, the "
+                        + "built-in one is used). ", "MAKO-FG：学习型混合配合 Bloodframe 的运动估计，测试设备较少（无法运行时改用内置算法）。");
+            help += tr("Takes effect the next time the game starts.", "下次启动生效。");
+            pick(tr("Generator", "帧生成算法"), help, kinds.toArray(new String[0]), Math.max(current, 0), k -> {
+                int id = ids.get(k);
+                if (id == 1) builtin.mkdirs();
+                else Drivers.deleteTree(builtin);
+                if (id == 2) makoFlag.mkdirs();
+                else Drivers.deleteTree(makoFlag);
+                if (id == 3) lsfg40.mkdirs();
+                else Drivers.deleteTree(lsfg40);
             });
         }
+        if (!makoFiles)
+            note(tr("MAKO-FG (experimental): put weights.bin and transport.spv from the MAKO-FG V1.24 release "
+                    + "(github.com/eugeniosegala/MAKO-FG, not included: CC BY-NC 4.0, non-commercial use only) in the "
+                    + "game folder's mako folder, and it appears under Generator.",
+                    "MAKO-FG（实验性）：将 MAKO-FG V1.24 发布包中的 weights.bin 和 transport.spv（github.com/eugeniosegala/MAKO-FG，"
+                    + "未附带；CC BY-NC 4.0，仅限非商业用途）放入游戏文件夹的 mako 目录，即可在“帧生成算法”中选择。"));
         exclusive(tr("Target", "目标帧率"),
                 tr("Off: one generated picture between each two real ones (30 → 60). With a target, as many as it takes to "
                         + "reach it, like Lossless Scaling's adaptive mode: at 20 real fps two (60), on a 120 Hz screen up "
@@ -669,6 +706,35 @@ final class SettingsMenu {
     }
 
     private void buildPerformance() {
+        header(tr("CPU work", "CPU 负载"));
+        flag(tr("Record GPU commands on their own thread", "在独立线程录制 GPU 命令"),
+                tr("The game's submit thread only queues the Vulkan calls, and a second thread records them, in the same order: "
+                        + "less time on the thread the frame waits for. On by default: turn it off if the game crashes or glitches "
+                        + "with it. Applies at once.",
+                        "游戏的提交线程只把 Vulkan 调用排队，由另一个线程按同样顺序录制，减少每帧要等待的线程耗时。默认开启；若崩溃或画面异常可关闭。立即生效。"),
+                "no_cmd_thread", true);
+        flag(tr("Reuse the last pipeline", "复用上一个管线"),
+                tr("When nothing that makes up a draw's GPU pipeline changed since the last draw, it's reused without looking it up "
+                        + "again. On by default: turn it off if graphics glitch with it. Applies at once.",
+                        "若自上次绘制以来构成管线的状态没有变化，直接复用而不重新查找。默认开启；若画面异常可关闭。立即生效。"),
+                "no_pso_stamp", true);
+        flag(tr("Skip repeated compute binds", "跳过重复的计算绑定"),
+                tr("A compute pass that uses what the last one already bound doesn't bind it again. On by default: turn it off if "
+                        + "graphics glitch with it. Applies at once.",
+                        "计算任务若与上一个使用相同的管线与资源，不再重复绑定。默认开启；若画面异常可关闭。立即生效。"),
+                "no_compute_skip", true);
+        flag(tr("Reuse buffers read from mirrors", "复用镜像缓冲区绑定"),
+                tr("Draws in a row that read the same large game buffers (already copied to the GPU this frame) reuse the last "
+                        + "draw's buffer bindings instead of building them again. On by default: turn it off if models flicker or "
+                        + "look wrong with it. Applies at once.",
+                        "连续读取同一批大型游戏缓冲区（本帧已复制到 GPU）的绘制，复用上一次的缓冲区绑定。默认开启；若模型闪烁或异常可关闭。立即生效。"),
+                "no_mirror_memo", true);
+        flag(tr("Watch memory for writes", "监视内存写入"),
+                tr("Compressed and mipmapped textures, and models, are watched for the game's writes instead of being "
+                        + "checked every frame (about a quarter of the submit thread's time in a hunt). On by default: if a "
+                        + "texture or icon shows stale or flashes, turn it off. Applies at the next start.",
+                        "压缩及带多级纹理的贴图和模型改为监视游戏的写入，而不是每帧检查（狩猎时约占提交线程四分之一的时间）。默认开启：若贴图或图标显示旧内容或闪烁，请关闭。下次启动生效。"),
+                "no_watch_more", true);
         header(tr("GPU work", "GPU 负载"));
         flag(tr("Skip empty GPU barriers", "跳过空 GPU 屏障"),
                 tr("About half of the GPU's full stops in a frame come right after another one with nothing in between, and "
@@ -1115,15 +1181,6 @@ final class SettingsMenu {
                         "告诉 GPU 驱动每个纹理会以哪些格式读取，使其能在内存中保持压缩（Adreno 的 UBWC、Mali 的 AFBC），可能降低 GPU 耗时。"
                         + "默认开启；关闭即旧方式，可用于对比 GPU 耗时。下次启动生效。"),
                 "no_format_lists", true);
-        header(tr("HUD probe", "HUD 探测"));
-        note(tr("For mapping the game's HUD: leaves out a run of the frame's draws so you can see what disappears. "
-                + "Take a trace (the capture button) to see what each numbered draw is. Needs the HUD on screen.",
-                "用于定位游戏 HUD：不绘制每帧中的一段绘制调用，观察哪些画面元素消失。通过截取跟踪（截图按钮）可查看每个编号的绘制内容。需要屏幕上显示 HUD。"));
-        number(tr("Skip the last draws", "跳过末尾绘制数"), tr("How many of the frame's last draws to keep drawn before the run that is left out. The HUD is drawn "
-                + "at the very end of the frame, so start at 0.", "在被隐藏的区间之前，保留绘制的末尾绘制数量。HUD 在每帧的最后绘制，所以从 0 开始。"),
-                0, 1995, 5, "", () -> tailValue(0), v -> setTail(v, tailValue(1)));
-        number(tr("Hide how many", "隐藏数量"), tr("How many draws in a row to leave out, counted back from there. 0 turns the probe off.", "从该处向前连续隐藏的绘制数量。0 为关闭。"),
-                0, 60, 1, "", () -> tailValue(1), v -> setTail(tailValue(0), v));
         header(tr("Log", "日志"));
         flag(tr("Detailed log", "详细日志"),
                 tr("Writes much more to log.txt (every draw's state, textures…). Slower: only for a report.", "将每次绘制的状态、纹理等写入 log.txt，会降低性能。仅建议在收集报告时开启。"),
@@ -1141,6 +1198,11 @@ final class SettingsMenu {
                 tr("Every 10 seconds, where the port's CPU time goes (\"perfil\" lines in the log), without the rest of "
                         + "the detailed log. Turn it on, play a minute, and send the report.", "每 10 秒将 CPU 耗时分布写入日志的「perfil」行。开启后游玩一分钟再保存报告即可。"),
                 "perf_stats", false);
+        flag(tr("CPU profile (functions)", "CPU 函数分析"),
+                tr("Every minute, for 10 seconds, which functions the busiest threads spend their CPU time in (\"perfil cpu\" "
+                        + "lines in the log). Turn it on, play two minutes where it's slow, and send the report.",
+                        "每分钟用 10 秒记录最繁忙的线程把 CPU 时间花在哪些函数上（日志中的「perfil cpu」行）。开启后在卡顿的地方游玩两分钟，再发送报告。"),
+                "cpu_profile", false);
         header(tr("Bug report", "问题报告"));
         note(tr("For testers: stand where the problem shows, tap Capture this frame, wait a few seconds, then Save the "
                 + "report and send the zip from your Download folder.", "在能看到问题的位置点「捕获当前帧」，稍等几秒，再保存报告。压缩包位于下载目录。") + (reportStatus != null ? "\n" + reportStatus : ""));
@@ -1341,7 +1403,7 @@ final class SettingsMenu {
                     cfg.cameraSwipe = v != 0;
                     build();  // (the camera warning at the end of the page)
                 });
-        number(tr("Swipe speed", "滑动速度"), tr("How far the camera turns for the same drag.", "相同拖动距离对应的镜头转动幅度。"), 25, 300, 25, " %", () -> cfg.swipeSpeed,
+        number(tr("Swipe speed", "滑动速度"), tr("How far the camera turns for the same drag.", "相同拖动距离对应的镜头转动幅度。"), 25, 500, 25, " %", () -> cfg.swipeSpeed,
                 v -> cfg.swipeSpeed = v);
         number(tr("Stick dead zone", "摇杆死区"),
                 tr("How far a touch stick moves from its centre before it counts.", "虚拟摇杆离开中心多远后开始响应。"), 0, 30, 1, " %",
@@ -2622,11 +2684,11 @@ final class SettingsMenu {
     // Every switch the menu has ever written as its own file, so Restore default settings clears old folders too.
     private static final String[] SWITCHES = {
         "ldn_mitm", "ldn_diagnostics",
-        "60fps", "adreno_turbo", "fast_textures", "cutout", "system_bars", "cool_down", "no_hud_heat", "no_tight_barriers", "tight_barriers", "barrier_bits", "int_attribs", "gpu_unswizzle", "async_present", "pipeline_threads_1", "pipeline_threads_3", "pipeline_threads_4", "fg_target_60", "fg_target_90", "fg_target_120", "dynamic_state", "vertex_input_state",
+        "watch_more", "no_watch_more", "60fps", "adreno_turbo", "fast_textures", "cutout", "system_bars", "cool_down", "no_hud_heat", "no_tight_barriers", "tight_barriers", "barrier_bits", "int_attribs", "gpu_unswizzle", "async_present", "pipeline_threads_1", "pipeline_threads_3", "pipeline_threads_4", "fg_target_60", "fg_target_90", "fg_target_120", "dynamic_state", "vertex_input_state",
         "no_dynamic_state", "astc_cache_in_data_folder", "spirv_cache_in_data_folder", "bc_astc", "aspect_16_10", "aspect_21_9", "aspect_4_3", "aspect_stretch", "stretch_16_9", "hud_stretch", "no_native_aspect", "bindless_arrays", "breadcrumbs",
         "capture_button", "count_check", "depth_gequal", "dock_mode", "effects_lower", "effects_lowest", "fast_depth", "fps_20", "fps_25", "fps_40",
-        "fps_45", "gpu_occlusion", "hud_battery", "hud_cpu", "hud_frametime", "hud_gpu", "hud_ram", "hud_shaders", "no_hud_battery", "no_hud_cpu",
-        "no_hud_frametime", "no_hud_gpu", "no_hud_ram", "no_hud_shaders", "lsfg_no_guard", "keep_dead_functions", "log_lines", "low_memory", "no_format_lists", "memory_saver", "model_detail_high", "model_detail_low", "draw_distance_75", "draw_distance_50", "draw_distance_33", "draw_distance_25",
+        "fps_45", "fps_90", "fps_120", "gpu_occlusion", "hud_battery", "hud_cpu", "hud_frametime", "hud_gpu", "hud_ram", "hud_shaders", "no_hud_battery", "no_hud_cpu",
+        "no_hud_frametime", "no_hud_gpu", "no_hud_ram", "no_hud_shaders", "sgsr", "lsfg_no_guard", "keep_dead_functions", "log_lines", "low_memory", "no_format_lists", "memory_saver", "model_detail_high", "model_detail_low", "draw_distance_75", "draw_distance_50", "draw_distance_33", "draw_distance_25",
         "model_detail_lowest", "model_detail_min", "no_adpf", "no_af", "no_affinity", "no_ao", "no_async_shaders", "no_bindless_arrays", "no_bloom",
         "no_chromatic_aberration", "no_depth_of_field", "no_dynamic_resolution", "dynres_wide", "no_dynamic_shadows",
         "no_effect_ssr", "no_film_grain", "no_foliage_sway", "no_fps", "no_fsr", "no_fxaa", "no_god_rays",

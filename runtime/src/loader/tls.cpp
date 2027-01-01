@@ -16,7 +16,6 @@ extern "C" void nier_tls_slow();
 namespace tls {
 namespace {
 
-constexpr int kSlot = 2;          // TLS_SLOT_APP de bionic
 constexpr size_t kTcbSize = 16;   // musl en AArch64: el bloque del módulo va detrás de 16 bytes
 
 struct Template {
@@ -31,11 +30,19 @@ std::vector<uint8_t*> g_blocks;  // bloques vivos, para darles la plantilla si l
 pthread_key_t g_key;
 pthread_once_t g_key_once = PTHREAD_ONCE_INIT;
 
-uintptr_t* bionic_tp() {
+uintptr_t* host_tp() {
     uintptr_t* tp;
     asm volatile("mrs %0, tpidr_el0" : "=r"(tp));
     return tp;
 }
+
+// El TP del juego en cada hilo, a la misma distancia de tpidr_el0 en todos
+#ifdef __ANDROID__
+uintptr_t& game_tp() { return host_tp()[2]; }  // TLS_SLOT_APP de bionic
+#else
+__thread uintptr_t t_game_tp __attribute__((tls_model("local-exec")));
+uintptr_t& game_tp() { return t_game_tp; }
+#endif
 
 void fill(uint8_t* block) {
     if (g_tpl.known) memcpy(block + g_tpl.offset, g_tpl.image, g_tpl.image_size);
@@ -48,13 +55,12 @@ void free_block(void* p) {
         g_blocks.erase(std::remove(g_blocks.begin(), g_blocks.end(), block), g_blocks.end());
     }
     // Si otro destructor del hilo vuelve a leer el TLS del juego, el stub le da un bloque nuevo.
-    if (bionic_tp()[kSlot] == reinterpret_cast<uintptr_t>(block)) bionic_tp()[kSlot] = 0;
+    if (game_tp() == reinterpret_cast<uintptr_t>(block)) game_tp() = 0;
     free(block);
 }
 
 uintptr_t ensure() {
-    uintptr_t* tp = bionic_tp();
-    if (tp[kSlot]) return tp[kSlot];
+    if (game_tp()) return game_tp();
     pthread_once(&g_key_once, [] { pthread_key_create(&g_key, free_block); });
     std::lock_guard lock(g_m);
     // Sin plantilla aún (el hilo principal antes de DT_INIT) se reserva de sobra; set_template la copia luego.
@@ -64,9 +70,9 @@ uintptr_t ensure() {
     memset(block, 0, size);
     fill(block);
     g_blocks.push_back(block);
-    tp[kSlot] = reinterpret_cast<uintptr_t>(block);
+    game_tp() = reinterpret_cast<uintptr_t>(block);
     pthread_setspecific(g_key, block);
-    return tp[kSlot];
+    return game_tp();
 }
 
 constexpr uint32_t kNop = 0xD503201F;
@@ -85,7 +91,7 @@ void thread_start() { ensure(); }
 const uintptr_t* observed_layout(size_t& words) {
     std::lock_guard lock(g_m);
     words=g_tpl.known ? (g_tpl.offset+g_tpl.total_size)/sizeof(uintptr_t) : 0;
-    auto* block=reinterpret_cast<uint8_t*>(bionic_tp()[kSlot]);
+    auto* block=reinterpret_cast<uint8_t*>(game_tp());
     if(std::find(g_blocks.begin(),g_blocks.end(),block)==g_blocks.end())return nullptr;
     return reinterpret_cast<const uintptr_t*>(block);
 }
@@ -124,6 +130,7 @@ bool patch(Module& mod, std::string& err) {
     const uint64_t slow = reinterpret_cast<uint64_t>(&nier_tls_slow);
     memcpy(&veneer[6], &slow, sizeof slow);
 
+    const auto slot = static_cast<uint32_t>(&game_tp() - host_tp());
     size_t count = 0;
     for (size_t k = 0; k < words; k++) {
         const uint32_t insn = text[k];
@@ -138,7 +145,7 @@ bool patch(Module& mod, std::string& err) {
         uint32_t* site = &text[k];
         uint32_t* back = site + 1;
         stub[0] = insn;                              // mrs xN, tpidr_el0
-        stub[1] = 0xF9400800 | n << 5 | n;           // ldr xN, [xN, #16]: el TP del juego
+        stub[1] = 0xF9400000 | slot << 10 | n << 5 | n;  // ldr xN, [xN, #slot * 8]: el TP del juego
         stub[2] = 0xB4000040 | n;                    // cbz xN, +8: el hilo aún no tiene bloque
         stub[3] = branch(&stub[3], back, 0x14000000);
         if (n == 0) {

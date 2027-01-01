@@ -311,6 +311,18 @@ void game_tweaks();
 // Con FSR 1 (fsr.cpp) si el formato lo permite; si no, un blit lineal.
 bool blit_to_swapchain(Texture& texture, const VkRect2D& crop, VkImage swapchain_image, VkFormat format, VkExtent2D extent,
                        VkCommandBuffer cmd);
+// The finished picture, for a present that doesn't take executor_mutex(): NvnSubmit keeps that lock through each submission,
+// and the Presenter waited 9 to 16 ms a frame for it, with the next frame's work going onto the GPU's queue ahead of the
+// picture. hold_present (on NvnSubmit, as the frame ends) says what to read, and what it names isn't destroyed until
+// release_present, once the present is on the queue; one at a time, in order. false: the present takes the lock as before.
+struct PresentSource {
+    VkImageView view = VK_NULL_HANDLE;
+    VkExtent2D size{}, viewport{};  // the texture's, and the part from its corner that's shown
+    uint64_t held = 0;
+};
+bool hold_present(Texture& texture, const VkRect2D& crop, VkFormat swapchain_format, VkExtent2D screen, PresentSource* source);
+void release_present(const PresentSource& source);
+uint64_t frame_number();  // (NvnSubmit's thread) the frame being replayed: up to next_frame(), the one presented
 // Where the picture goes on a screen of that size (the aspect ratio setting): its size and top-left corner
 void picture_rect(VkExtent2D screen, VkExtent2D* out, VkOffset2D* at);
 // Se presentó un frame (window.cpp): las texturas que escribe la CPU se revisan una vez por frame.
@@ -334,7 +346,21 @@ bool wait_submit(uint64_t submit, uint64_t timeout_ns);
 void wait_idle();
 // La VkQueue no admite accesos concurrentes: todo vkQueueSubmit/vkQueuePresentKHR pasa por este mutex (solo
 // la llamada: no se espera nada con él). Va después de executor_mutex() si se toman los dos.
-std::mutex& vk_queue_mutex();
+// lock() first waits until every submission already given to the submit thread (executor.cpp, SubmitThread) is on the queue:
+// whoever takes it submits after them, as when the executor submitted by itself. lock_now() doesn't wait: only for what
+// needs no order with them (a present, whose own semaphore orders it).
+class QueueMutex {
+public:
+    void lock();
+    void unlock() { m_.unlock(); }
+    void lock_now() { m_.lock(); }
+
+private:
+    std::mutex m_;
+};
+QueueMutex& vk_queue_mutex();
+// Waits until the submissions given so far are on the queue. For vkDeviceWaitIdle, with executor_mutex() held (so no new ones).
+void vk_submit_drain();
 // Lo que el juego suelta (la imagen de una textura, un sampler) puede seguir en un envío pendiente: se
 // destruye cuando la GPU termina el último envío hecho hasta ahora; con la imagen caen sus vistas y
 // framebuffers. Quien toca un objeto que el ejecutor puede estar leyendo toma executor_mutex() (el mismo

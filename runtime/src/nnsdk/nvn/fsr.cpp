@@ -7,6 +7,7 @@
 // into out_ and the copy, as before.
 
 #include "nnsdk/nvn/fsr.h"
+#include "nnsdk/nvn/commands.h"
 
 #include <cmath>
 #include <cstring>
@@ -42,6 +43,12 @@ public:
         const bool unorm = format == VK_FORMAT_R8G8B8A8_UNORM || format == VK_FORMAT_B8G8R8A8_UNORM;
         if (!unorm || !setup()) return false;
         VkFramebuffer fb = present_ready(format) ? framebuffer(dst, format, screen) : VK_NULL_HANDLE;
+        // SGSR 1 (<datos>/sgsr, live): one fragment pass from the game's picture straight into the swapchain image, no
+        // EASU and no image between. Without the present pass (or its pipeline), FSR 1 as before
+        if (fb && sgsr_ && NVN_FLAG("sgsr")) {
+            draw_sgsr(cmd, fb, src, in, viewport, out, at, screen);
+            return true;
+        }
         if (!fb && format != VK_FORMAT_R8G8B8A8_UNORM) return false;  // (the copy needs the same format)
         if (!images(out, fb == VK_NULL_HANDLE)) return false;
 
@@ -130,6 +137,22 @@ public:
         return true;
     }
 
+    // For the present that doesn't take the executor's lock: SGSR 1 set up for this format, and no target of another size
+    // (what would have to wait for the GPU, or make a pipeline, is left to record() with the lock)
+    bool direct_ready(VkFormat format, VkExtent2D screen) {
+        std::lock_guard lock(m_);
+        return direct_ready_locked(format, screen);
+    }
+    bool record_direct(VkCommandBuffer cmd, VkImageView src, VkExtent2D in, VkExtent2D viewport, VkImage dst, VkFormat format,
+                       VkExtent2D out, VkOffset2D at, VkExtent2D screen) {
+        std::lock_guard lock(m_);
+        if (!src || !direct_ready_locked(format, screen)) return false;
+        const VkFramebuffer fb = framebuffer(dst, format, screen);
+        if (!fb) return false;
+        draw_sgsr(cmd, fb, src, in, viewport, out, at, screen);
+        return true;
+    }
+
     // The swapchain's images are going away (window.cpp, with the queue idle): their views and framebuffers with them
     void forget_swapchain() {
         std::lock_guard lock(m_);
@@ -150,6 +173,54 @@ private:
     struct Pass {
         VkPipeline pipeline = VK_NULL_HANDLE;
     };
+
+    bool direct_ready_locked(VkFormat format, VkExtent2D screen) const {
+        if (failed_ || present_failed_ || !layout_ || !present_ || !sgsr_ || pass_for_.first != format || !NVN_FLAG("sgsr") ||
+            NVN_FLAG("no_fsr") || NVN_FLAG("fsr_copy"))
+            return false;
+        for (const auto& [image, t] : targets_)
+            if (t.extent.width != screen.width || t.extent.height != screen.height) return false;
+        return true;
+    }
+
+    void draw_sgsr(VkCommandBuffer cmd, VkFramebuffer fb, VkImageView src, VkExtent2D in, VkExtent2D viewport, VkExtent2D out,
+                   VkOffset2D at, VkExtent2D screen) {
+        if (!sgsr_logged_) NVN_LOG("fsr: SGSR 1 (Snapdragon Game Super Resolution) straight into the swapchain\n");
+        sgsr_logged_ = true;
+        // (the render pass's first dependency covers the game's picture and what the caller recorded before)
+        VkClearValue black{};
+        VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+        rb.renderPass = pass_for_.second;
+        rb.framebuffer = fb;
+        rb.renderArea = {{0, 0}, screen};
+        rb.clearValueCount = 1;
+        rb.pClearValues = &black;
+        vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, sgsr_);
+        const VkViewport vp{static_cast<float>(at.x), static_cast<float>(at.y), static_cast<float>(out.width),
+                            static_cast<float>(out.height), 0.0f, 1.0f};
+        const VkRect2D sc{at, out};
+        vkCmdSetViewport(cmd, 0, 1, &vp);
+        vkCmdSetScissor(cmd, 0, 1, &sc);
+        VkDescriptorImageInfo info{sampler_, src, VK_IMAGE_LAYOUT_GENERAL};
+        VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        w.dstBinding = 0;
+        w.descriptorCount = 1;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        w.pImageInfo = &info;
+        push_(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, sgsr_layout_, 0, 1, &w);
+        const float iw = static_cast<float>(in.width), ih = static_cast<float>(in.height);
+        struct {
+            int32_t x, y, w, h;
+            float tex[4];
+            float scale[2];
+        } pc{at.x, at.y, static_cast<int32_t>(out.width), static_cast<int32_t>(out.height), {1.0f / iw, 1.0f / ih, iw, ih},
+             {static_cast<float>(viewport.width) / iw, static_cast<float>(viewport.height) / ih}};
+        static_assert(sizeof pc == 40);
+        vkCmdPushConstants(cmd, sgsr_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, &pc);
+        vkCmdDraw(cmd, 3, 1, 0, 0);
+        vkCmdEndRenderPass(cmd);  // (leaves the image in TRANSFER_DST_OPTIMAL, as the caller had it)
+    }
 
     bool fail(const char* why) {
         NVN_LOG("fsr: %s; se escala con el blit de siempre\n", why);
@@ -249,6 +320,7 @@ private:
         if (same && (!need_out || out_.image)) return true;
         VkContext* c = vk();
         if (!same && mid_.image) {
+            vk_submit_drain();
             vkDeviceWaitIdle(c->device);  // (rare. The GPU may still read the old ones)
             destroy(mid_);
             destroy(out_);
@@ -280,10 +352,12 @@ private:
         if (present_ && pass_for_.first == format) return true;
         VkContext* c = vk();
         if (present_) {  // (another format: rare)
+            vk_submit_drain();
             vkDeviceWaitIdle(c->device);
             vkDestroyPipeline(c->device, present_, nullptr);
+            if (sgsr_) vkDestroyPipeline(c->device, sgsr_, nullptr);
             vkDestroyRenderPass(c->device, pass_for_.second, nullptr);
-            present_ = VK_NULL_HANDLE;
+            present_ = sgsr_ = VK_NULL_HANDLE;
             pass_for_ = {};
             for (auto& [image, t] : targets_) {
                 vkDestroyFramebuffer(c->device, t.framebuffer, nullptr);
@@ -408,12 +482,39 @@ private:
         gi.layout = present_layout_;
         gi.renderPass = pass;
         const VkResult r = vkCreateGraphicsPipelines(c->device, VK_NULL_HANDLE, 1, &gi, nullptr, &present_);
-        for (VkShaderModule m : modules) vkDestroyShaderModule(c->device, m, nullptr);
         if (r != VK_SUCCESS) {
+            for (VkShaderModule m : modules) vkDestroyShaderModule(c->device, m, nullptr);
             present_ = VK_NULL_HANDLE;
             vkDestroyRenderPass(c->device, pass, nullptr);
             return no("vkCreateGraphicsPipelines");
         }
+#ifdef HAVE_sgsr_present_frag_SPV
+        // SGSR 1's pass: the same triangle and render pass, its own fragment shader and constants (40 bytes). One that
+        // doesn't build leaves SGSR off (FSR 1 instead), the rest as it is
+        if (!sgsr_layout_) {
+            const VkPushConstantRange pc{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 40};
+            VkPipelineLayoutCreateInfo pl{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+            pl.setLayoutCount = 1;
+            pl.pSetLayouts = &present_set_layout_;
+            pl.pushConstantRangeCount = 1;
+            pl.pPushConstantRanges = &pc;
+            if (vkCreatePipelineLayout(c->device, &pl, nullptr, &sgsr_layout_) != VK_SUCCESS) sgsr_layout_ = VK_NULL_HANDLE;
+        }
+        VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        smi.codeSize = sizeof k_sgsr_present_frag_spv;
+        smi.pCode = k_sgsr_present_frag_spv;
+        VkShaderModule sgsr_module = VK_NULL_HANDLE;
+        if (sgsr_layout_ && vkCreateShaderModule(c->device, &smi, nullptr, &sgsr_module) == VK_SUCCESS) {
+            stages[1].module = sgsr_module;
+            gi.layout = sgsr_layout_;
+            if (vkCreateGraphicsPipelines(c->device, VK_NULL_HANDLE, 1, &gi, nullptr, &sgsr_) != VK_SUCCESS) {
+                sgsr_ = VK_NULL_HANDLE;
+                NVN_LOG("fsr: SGSR 1's pipeline didn't build: FSR 1 instead\n");
+            }
+            vkDestroyShaderModule(c->device, sgsr_module, nullptr);
+        }
+#endif
+        for (VkShaderModule m : modules) vkDestroyShaderModule(c->device, m, nullptr);
         pass_for_ = {format, pass};
         NVN_LOG("fsr: RCAS straight into the swapchain (format %d)\n", format);
         return true;
@@ -427,6 +528,7 @@ private:
             return it->second.framebuffer;
         VkContext* c = vk();
         if (it != targets_.end()) {  // (a size the forget didn't see: shouldn't happen)
+            vk_submit_drain();
             vkDeviceWaitIdle(c->device);
             vkDestroyFramebuffer(c->device, it->second.framebuffer, nullptr);
             vkDestroyImageView(c->device, it->second.view, nullptr);
@@ -496,7 +598,9 @@ private:
 
     std::mutex m_;
     bool failed_ = false, pending_layout_ = false, present_failed_ = false;
-    VkPipeline present_ = VK_NULL_HANDLE;
+    VkPipeline present_ = VK_NULL_HANDLE, sgsr_ = VK_NULL_HANDLE;
+    VkPipelineLayout sgsr_layout_ = VK_NULL_HANDLE;
+    bool sgsr_logged_ = false;
     VkDescriptorSetLayout present_set_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout present_layout_ = VK_NULL_HANDLE;
     std::pair<VkFormat, VkRenderPass> pass_for_{VK_FORMAT_UNDEFINED, VK_NULL_HANDLE};
@@ -519,6 +623,11 @@ bool record(VkCommandBuffer cmd, VkImageView src, VkExtent2D src_extent, VkExten
     return g_fsr.record(cmd, src, src_extent, viewport, dst, dst_format, dst_extent, dst_offset, screen);
 }
 
+bool direct_ready(VkFormat dst_format, VkExtent2D screen) { return g_fsr.direct_ready(dst_format, screen); }
+bool record_direct(VkCommandBuffer cmd, VkImageView src, VkExtent2D src_extent, VkExtent2D viewport, VkImage dst,
+                   VkFormat dst_format, VkExtent2D dst_extent, VkOffset2D dst_offset, VkExtent2D screen) {
+    return g_fsr.record_direct(cmd, src, src_extent, viewport, dst, dst_format, dst_extent, dst_offset, screen);
+}
 void forget_swapchain() { g_fsr.forget_swapchain(); }
 
 }  // namespace nvn::fsr

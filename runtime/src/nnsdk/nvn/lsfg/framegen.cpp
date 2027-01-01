@@ -41,7 +41,9 @@
 #include "nnsdk/nvn/fsr.h"
 #include "nnsdk/nvn/hud.h"
 #include "nnsdk/nvn/lsfg/chain.h"
+#include "nnsdk/nvn/lsfg/chain40.h"
 #include "nnsdk/nvn/lsfg/dll.h"
+#include "nnsdk/nvn/lsfg/mako.h"
 #include "nnsdk/nvn/lsfg/motion.h"
 #include "nnsdk/nvn/nvn.h"
 #include "nnsdk/nvn/objects.h"
@@ -114,10 +116,10 @@ private:
     void start_job(VkExtent2D extent, VkFormat format, float flow);
     void poll_job();
     bool compile(std::string* why, bool* missing);
+    bool compile40(std::string* why, bool* missing);
     void log_stats(Clock::time_point now);
     bool record_lsfg(int index, const Texture& t, const VkRect2D& crop, uint64_t n, bool generate);
     bool record_blit(VkCommandBuffer blit, const Window& w, uint32_t image);
-    bool wait_generations(uint64_t timeout_ns);
     int64_t refresh_ns(const Window& w);
     void present_extras(Window& w, Slot& s, uint64_t n, int m, int64_t first_ns);
     int multiplier_ = 2, wanted_ = 2, wanted_frames_ = 0;  // pictures per real frame, the real one included
@@ -132,18 +134,36 @@ private:
     // Hilo de fondo: compila (la primera vez) y monta una cadena; el hilo que presenta recoge el resultado.
     struct Job {
         std::mutex m;
-        bool busy = false, done = false, fatal = false, missing = false, fell_back = false;
+        bool busy = false, done = false, fatal = false, missing = false, fell_back = false, mako_failed = false,
+             lsfg40_failed = false;
         Generator* chain = nullptr;  // sin unique_ptr: un resultado sin recoger no se destruye al salir del proceso
         std::string why;
         double ms = 0;
     } job_;
     Pipelines pipelines_;     // los escribe solo el hilo de fondo, antes de la primera cadena
     bool compiled_ = false;   // ídem; se lee con el trabajo ya terminado
+    // LSFG 4.0 (chain40.h): its pipelines, made once by the background thread like LSFG 3.x's
+    Pipelines40 pipelines40_;
+    bool compiled40_ = false;
     const char* variant_ = "";
     // The built-in generator (motion.h) instead of LSFG: chosen (<datos>/fg_builtin), or LSFG couldn't run here (no DLL,
     // or its chain can't be built on this GPU), which holds until the game restarts
     bool lsfg_unusable_ = false;
-    bool want_builtin() const { return lsfg_unusable_ || NVN_FLAG("fg_builtin"); }
+    // (MAKO-FG chosen but not there or not running here: the built-in one too, not Lossless Scaling)
+    bool want_builtin() const {
+        return lsfg_unusable_ || NVN_FLAG("fg_builtin") || (NVN_FLAG("fg_mako") && (mako_unusable_ || !Mako::available()));
+    }
+    // MAKO-FG (mako.h, experimental): chosen (<datos>/fg_mako) and its model files there; one that can't be built here
+    // isn't tried again this session (the built-in one instead)
+    bool mako_unusable_ = false;
+    bool want_mako() const { return !mako_unusable_ && NVN_FLAG("fg_mako") && Mako::available(); }
+    // LSFG 4.0 (<datos>/lsfg_model_40, Settings → Frame generation → Generator) instead of 3.x, with a Lossless.dll that
+    // has it; one that can't run here (no LSFG 4.0 in the DLL, a GPU without format-less storage writes) isn't tried
+    // again this session (LSFG 3.x instead)
+    bool lsfg40_unusable_ = false;
+    bool want_lsfg40() const { return !lsfg40_unusable_ && NVN_FLAG("lsfg_model_40") && !want_mako() && !want_builtin(); }
+    // The generator wanted now, as its kind(): 'M' MAKO-FG, 'b' built-in, '4' LSFG 4.0, 'L' Lossless Scaling's 3.x
+    char wanted_kind() const { return want_mako() ? 'M' : want_builtin() ? 'b' : want_lsfg40() ? '4' : 'L'; }
 
     Generator* chain_ = nullptr;    // la que se usa
     Generator* retired_ = nullptr;  // apagada o reconstruida: se suelta cuando la GPU acaba sus envíos
@@ -318,18 +338,51 @@ void FrameGen::start_job(VkExtent2D extent, VkFormat format, float flow) {
         job_.busy = true;
         job_.done = false;
     }
-    const bool builtin = want_builtin();
-    const bool need_compile = !compiled_ && !builtin;
+    const bool mako = want_mako();
+    const bool builtin = want_builtin() || mako;
+    const bool lsfg40 = !builtin && want_lsfg40();
+    const bool need_compile40 = lsfg40 && !compiled40_;
+    const bool need_compile = !compiled_ && !builtin && !lsfg40;
     state_ = State::Waiting;
     if (need_compile) NVN_LOG("lsfg: compilando los shaders en segundo plano (hasta entonces, sin generar)\n");
-    std::thread([this, extent, format, flow, need_compile, builtin] {
+    std::thread([this, extent, format, flow, builtin, mako, lsfg40, need_compile40] {
         pthread_setname_np(pthread_self(), "NvnLsfg");
         const Clock::time_point t0 = Clock::now();
         std::string why;
-        bool fatal = false, missing = false, fell_back = false;
+        bool fatal = false, missing = false, fell_back = false, mako_failed = false, lsfg40_failed = false;
         std::unique_ptr<Generator> chain;
-        if (!builtin) {
-            if (need_compile && !compile(&why, &missing)) {
+        if (mako) {
+            // A marker while the driver builds the released shader: if that kills the process, the next start goes
+            // without MAKO-FG instead of dying again (delete the file to retry)
+            const std::string crumb = data_path("mako_compilando");
+            if (access(crumb.c_str(), F_OK) == 0) {
+                why = "the last time the process died building it (" + crumb + ")";
+            } else {
+                if (FILE* f = fopen(crumb.c_str(), "w")) fclose(f);
+                auto m = std::make_unique<Mako>();
+                if (m->create(extent, format, flow, &why)) chain = std::move(m);
+                unlink(crumb.c_str());
+            }
+            if (!chain) {
+                NVN_LOG("lsfg: MAKO-FG doesn't run here (%s): the built-in generator instead\n", why.c_str());
+                mako_failed = true;
+                why.clear();
+            }
+        }
+        if (lsfg40) {
+            std::string reason;
+            bool no_dll = false;
+            if (!need_compile40 || compile40(&reason, &no_dll)) {
+                auto four = std::make_unique<Chain40>();
+                if (four->create(pipelines40_, extent, format, flow, &reason)) chain = std::move(four);
+            }
+            if (!chain) {
+                NVN_LOG("lsfg: LSFG 4.0 doesn't run here (%s): LSFG 3.x instead\n", reason.c_str());
+                lsfg40_failed = !no_dll;  // (without a DLL at all, tried again once there is one, as LSFG 3.x is)
+            }
+        }
+        if (!builtin && !chain) {
+            if (!compiled_ && !compile(&why, &missing)) {
                 fatal = !missing;
             } else {
                 auto lsfg = std::make_unique<Chain>();
@@ -354,6 +407,8 @@ void FrameGen::start_job(VkExtent2D extent, VkFormat format, float flow) {
         job_.fatal = fatal;
         job_.missing = missing;
         job_.fell_back = fell_back;
+        job_.mako_failed = mako_failed;
+        job_.lsfg40_failed = lsfg40_failed;
         job_.chain = chain.release();
         job_.why = why;
         job_.ms = ms_between(t0, Clock::now());
@@ -364,7 +419,7 @@ void FrameGen::start_job(VkExtent2D extent, VkFormat format, float flow) {
 void FrameGen::poll_job() {
     std::unique_ptr<Generator> chain;
     std::string why;
-    bool fatal, missing, fell_back;
+    bool fatal, missing, fell_back, mako_failed, lsfg40_failed;
     double took;
     {
         std::lock_guard lock(job_.m);
@@ -376,9 +431,13 @@ void FrameGen::poll_job() {
         fatal = job_.fatal;
         missing = job_.missing;
         fell_back = job_.fell_back;
+        mako_failed = job_.mako_failed;
+        lsfg40_failed = job_.lsfg40_failed;
         took = job_.ms;
     }
     if (fell_back) lsfg_unusable_ = true;  // (no more tries with LSFG this session)
+    if (mako_failed) mako_unusable_ = true;
+    if (lsfg40_failed) lsfg40_unusable_ = true;
     if (missing) {  // sin DLL: se reintenta al apagar y volver a encender
         NVN_LOG("lsfg: %s; se reintenta al quitar y volver a poner <datos>/lsfg\n", why.c_str());
         missing_dll_ = true;
@@ -389,7 +448,7 @@ void FrameGen::poll_job() {
     if (!chain) return disable("no se pudo montar la cadena: " + why);
     NVN_LOG("lsfg: cadena %s %ux%u (formato %d), flujo %.2f, %s: %zu imágenes, %.1f MB, %u descriptor sets; %.0f ms\n",
             chain->name(), chain->extent().width, chain->extent().height, chain->format(), chain->flow(),
-            chain->name()[0] == 'L' ? variant_ : "Vulkan 1.1", chain->images(),
+            chain->kind() == 'L' ? variant_ : chain->kind() == '4' ? "FP32 from Direct3D" : "Vulkan 1.1", chain->images(),
             chain->bytes() / 1048576.0, chain->sets(), took);
     chain_ = chain.release();
     state_ = State::Ready;
@@ -410,12 +469,15 @@ bool FrameGen::compile(std::string* why, bool* missing) {
     Modules fp16, fp32;
     size_t bytes = 0;
     const Clock::time_point t0 = Clock::now();
-    if (DllStatus s = load_shaders(path, fp16, fp32, &bytes); s != DllStatus::Ok) {
-        *why = path + ": " + dll_status_name(s);
+    std::string untranslated;
+    const DllStatus status = load_shaders(path, fp16, fp32, &bytes, &untranslated);
+    if (status != DllStatus::Ok && status != DllStatus::Translated) {
+        *why = path + ": " + dll_status_name(status) + (untranslated.empty() ? "" : " (" + untranslated + ")");
         return false;
     }
-    NVN_LOG("lsfg: %s (%zu KB): %zu shaders FP16 y %zu FP32 en %.0f ms\n", path.c_str(), bytes >> 10, fp16.size(),
-            fp32.size(), ms_between(t0, Clock::now()));
+    NVN_LOG("lsfg: %s (%zu KB): %zu shaders FP16 y %zu FP32 en %.0f ms%s\n", path.c_str(), bytes >> 10, fp16.size(),
+            fp32.size(), ms_between(t0, Clock::now()),
+            status == DllStatus::Translated ? " (Direct3D, translated: the lsfg-vk beta DLL's own SPIR-V is better)" : "");
 
     const std::string crumb16 = data_path("lsfg_compilando_fp16"), crumb32 = data_path("lsfg_compilando_fp32");
     auto build = [&](const Modules& modules, bool float16, const std::string& crumb, std::string* reason) {
@@ -459,6 +521,33 @@ bool FrameGen::compile(std::string* why, bool* missing) {
     compiled_ = true;
     variant_ = "FP32";
     return true;
+}
+
+// On the background thread: the DLL's LSFG 4.0 shaders translated and audited, and their 32 pipelines. A marker in
+// <datos> while the driver makes them: if that kills the process, the next start goes without LSFG 4.0.
+bool FrameGen::compile40(std::string* why, bool* missing) {
+    const std::string path = find_dll();
+    if (path.empty()) return *missing = true, *why = "Lossless.dll not found", false;
+    const std::string crumb = data_path("lsfg40_compilando");
+    if (access(crumb.c_str(), F_OK) == 0)
+        return *why = "the last time the process died making its pipelines (delete " + crumb + " to retry)", false;
+    Modules modules;
+    size_t bytes = 0;
+    const Clock::time_point t0 = Clock::now();
+    const DllStatus status = load_shaders_40(path, modules, &bytes, why);
+    if (status != DllStatus::Ok && status != DllStatus::Translated) {
+        if (why->empty()) *why = path + ": " + dll_status_name(status);
+        return false;
+    }
+    NVN_LOG("lsfg: %s (%zu KB): %zu LSFG 4.0 shaders translated from Direct3D in %.0f ms\n", path.c_str(), bytes >> 10,
+            modules.size(), ms_between(t0, Clock::now()));
+    if (FILE* fc = fopen(crumb.c_str(), "w")) fclose(fc);
+    const Clock::time_point t1 = Clock::now();
+    const bool ok = pipelines40_.create(modules, why);
+    unlink(crumb.c_str());
+    if (ok) NVN_LOG("lsfg: LSFG 4.0 pipelines in %.0f ms\n", ms_between(t1, Clock::now()));
+    compiled40_ = ok;
+    return ok;
 }
 
 void FrameGen::log_stats(Clock::time_point now) {
@@ -650,9 +739,8 @@ void FrameGen::present(Window& w, Texture* t) {
     crop.extent.height = w.crop.extent.height ? std::min<uint32_t>(w.crop.extent.height, t->desc.height - crop.offset.y)
                                               : static_cast<uint32_t>(t->desc.height - crop.offset.y);
     const VkExtent2D extent{crop.extent.width * (reduced ? 3 : 4) / 4, crop.extent.height * (reduced ? 3 : 4) / 4};
-    const bool own = chain_ && chain_->name()[0] == 'b';  // (the built-in one)
     if (!chain_ || chain_->extent().width != extent.width || chain_->extent().height != extent.height ||
-        chain_->format() != t->vk_format || own != want_builtin() || chain_->flow() != flow) {
+        chain_->format() != t->vk_format || chain_->kind() != wanted_kind() || chain_->flow() != flow) {
         if (chain_) retire();
         if (!chain_ && !retired_) start_job(extent, t->vk_format, flow);
         warm_ = 0;
@@ -742,19 +830,11 @@ void FrameGen::present(Window& w, Texture* t) {
     const uint64_t n = warm_;
     bool generate = false;
     uint32_t image = 0;
-    // The first picture's time (1 / m; 0.5 for 2x). LSFG's constants can only change once the GPU is done with the
-    // last generation; if that takes too long, this frame goes without.
+    // The first picture's time (1 / m; 0.5 for 2x). Both generators take it in the command buffer (LSFG writes its
+    // constants there: Chain::write_time), so nothing waits for the last generation here any more.
     const float t0 = 1.0f / static_cast<float>(std::max(m, 2));
-    bool timed = true;
-    if (n >= kWarmFrames && t0 != chain_time_) {
-        if (chain_->name()[0] == 'L' && !wait_generations(kSlotWaitNs)) {
-            timed = false;
-            skip_busy_++;
-        } else if (chain_->set_time(t0)) {
-            chain_time_ = t0;
-        }
-    }
-    if (n >= kWarmFrames && timed) {
+    if (n >= kWarmFrames && t0 != chain_time_ && chain_->set_time(t0)) chain_time_ = t0;
+    if (n >= kWarmFrames) {
         VkResult r = vkAcquireNextImageKHR(c->device, w.swapchain, kAcquireNs, s.acquired, VK_NULL_HANDLE, &image);
         if (r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR) generate = true;
         else if (r == VK_TIMEOUT || r == VK_NOT_READY || r == VK_ERROR_OUT_OF_DATE_KHR) skip_image_++;
@@ -814,18 +894,6 @@ void FrameGen::present(Window& w, Texture* t) {
     if (m > 2) present_extras(w, s, n, m, queued_ns);
 }
 
-// Every submit still reading the generator (the GPU has to be done before LSFG's constants change)
-bool FrameGen::wait_generations(uint64_t timeout_ns) {
-    VkFence fences[kSlots * (1 + kMaxExtra)];
-    uint32_t count = 0;
-    for (Slot& s : slots_) {
-        if (s.pending && s.chain == chain_) fences[count++] = s.done;
-        for (Extra& e : s.extra)
-            if (e.pending) fences[count++] = e.done;
-    }
-    return !count || vkWaitForFences(vk()->device, count, fences, VK_TRUE, timeout_ns) == VK_SUCCESS;
-}
-
 // How long the screen shows each picture (VK_GOOGLE_display_timing's refresh cycle; 60 Hz without it)
 int64_t FrameGen::refresh_ns(const Window& w) {
     if (w.swapchain != refresh_of_) {
@@ -850,11 +918,9 @@ int64_t FrameGen::refresh_ns(const Window& w) {
 // real frame follows as always.
 void FrameGen::present_extras(Window& w, Slot& s, uint64_t n, int m, int64_t first_ns) {
     VkContext* c = vk();
-    const bool lsfg = chain_->name()[0] == 'L';
     for (int k = 2; k < m && k - 2 < kMaxExtra; k++) {
         Extra& e = s.extra[k - 2];
-        const VkFence before = k == 2 ? s.done : s.extra[k - 3].done;
-        if (lsfg && vkWaitForFences(c->device, 1, &before, VK_TRUE, kSlotWaitNs) != VK_SUCCESS) return;
+        // (no wait for the picture before: the time goes in this command buffer, after its work in queue order)
         if (!chain_->set_time(static_cast<float>(k) / static_cast<float>(m))) return;
         chain_time_ = static_cast<float>(k) / static_cast<float>(m);
         uint32_t image = 0;

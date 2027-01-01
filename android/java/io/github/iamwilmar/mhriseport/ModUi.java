@@ -20,7 +20,12 @@ final class ModUi extends GLSurfaceView implements GLSurfaceView.Renderer {
     private static native int nativeFrame(int width,int height);
     private static native void nativeSize(int width,int height);
     private static native boolean nativePending();
-    private static native void nativeMenu(boolean open);
+    private static native long nativeMenu(boolean open, long selected);
+    private void updateMenu(boolean open) {
+        android.content.SharedPreferences prefs = getContext().getSharedPreferences("mod_ui", 0);
+        long selected = nativeMenu(open, open ? prefs.getLong("last_mod", 0L) : 0L);
+        if (!open && selected != 0L) prefs.edit().putLong("last_mod", selected).apply();
+    }
     private static native void nativeTouch(float x,float y,boolean down);
     private static native boolean nativeWindowAt(float x, float y);
     private static native void nativeChar(int codepoint);
@@ -109,7 +114,7 @@ final class ModUi extends GLSurfaceView implements GLSurfaceView.Renderer {
             }
         }
         if (open) nativeScale(uiScale());  // (Menu size may have changed since)
-        nativeMenu(open);
+        updateMenu(open);
         int pass = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
         if (open) panel.flags &= ~pass;
         else panel.flags |= pass;
@@ -118,7 +123,8 @@ final class ModUi extends GLSurfaceView implements GLSurfaceView.Renderer {
         else setKeyboard(false);
     }
     void dispose() {
-        nativeMenu(false);
+        cancelPointer();
+        updateMenu(false);
         activity.getWindowManager().removeViewImmediate(this);
     }
     @Override public boolean onKeyDown(int key, KeyEvent event) {

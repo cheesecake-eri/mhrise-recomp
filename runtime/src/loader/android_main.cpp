@@ -28,7 +28,9 @@
 #include <string>
 
 #include "adrenotools/driver.h"
+#include "loader/imports.h"
 #include "loader/crash.h"
+#include "loader/pad.h"
 #include "loader/run.h"
 #include "nnsdk/host.h"
 #include "nnsdk/rutas.h"
@@ -129,14 +131,6 @@ NnsdkInput g_input;
 // Lo que suma cada fuente; publish() los junta en g_input. Atómicos: los toques llegan desde el hilo de la interfaz de
 // Java (GameActivity), las teclas y los ejes desde el de android_main.
 std::atomic<uint64_t> g_key_buttons{0}, g_axis_buttons{0};
-
-// Bits de nn::hid::NpadButton.
-enum : uint64_t {
-    kA = 1 << 0, kB = 1 << 1, kX = 1 << 2, kY = 1 << 3, kStickL = 1 << 4, kStickR = 1 << 5, kL = 1 << 6, kR = 1 << 7,
-    kZL = 1 << 8, kZR = 1 << 9, kPlus = 1 << 10, kMinus = 1 << 11, kLeft = 1 << 12, kUp = 1 << 13, kRight = 1 << 14,
-    kDown = 1 << 15, kStickLLeft = 1 << 16, kStickLUp = 1 << 17, kStickLRight = 1 << 18, kStickLDown = 1 << 19,
-    kStickRLeft = 1 << 20, kStickRUp = 1 << 21, kStickRRight = 1 << 22, kStickRDown = 1 << 23,
-};
 
 // Dos formas de leer los botones. Por nombre: el botón que Android llama A es la A de la consola original. Por posición: en un mando
 // de Xbox BUTTON_A es el de abajo, que en la consola original es la B.
@@ -275,8 +269,6 @@ uint64_t button_for(int32_t keycode, bool xbox) {
     }
 }
 
-int32_t to_stick(float v) { return static_cast<int32_t>(std::lround(std::fmax(-1.0f, std::fmin(1.0f, v)) * 32767.0f)); }
-
 uint64_t g_auto_buttons = 0;  // DEPURACIÓN: autojuego (NIER_AUTOJUEGO)
 // El jugador tocó el mando físico: el autojuego se retira para siempre (las teclas que inyecta adb vienen del
 // dispositivo virtual, id < 0, y no cuentan).
@@ -403,26 +395,6 @@ void publish() {
     // (a real stick's directions are in pad too, from g_axis_buttons: those don't count, only what was mapped)
     force_sticks((g_key_buttons | g_axis_forced | out | touch) & kStickDirs);
     record_input();
-}
-
-// Un botón tocado que se suelta antes de que el juego lo lea: que cuente unos frames (como las teclas)
-void latch(uint64_t bits) {
-    if (!bits) return;
-    timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    g_input.latched |= bits;
-    g_input.latched_until_ns = int64_t{ts.tv_sec} * 1'000'000'000 + ts.tv_nsec + 60'000'000;  // ~4 frames
-}
-
-// La zona muerta radial: dentro, quieto; fuera, de 0 a 1 otra vez, para no perder la finura cerca del centro
-void dead_zone(float* x, float* y, float zone) {
-    const float m = std::hypot(*x, *y);
-    if (m <= zone || m <= 0.0f) {
-        *x = *y = 0.0f;
-        return;
-    }
-    const float k = std::fmin(1.0f, (m - zone) / (1.0f - zone)) / m;
-    *x *= k, *y *= k;
 }
 
 void* recorder(void*) {
@@ -564,8 +536,7 @@ constexpr int64_t kEdgeGestureNs = 3'000'000'000;  // de posar el dedo a soltarl
 
 // Un toque de la pantalla para el panel del HUD, en píxeles de la ventana del juego (action: AMOTION_EVENT_ACTION_*)
 void touch_point(int32_t action, float x, float y, int64_t time_ns, int32_t width) {
-    const uint64_t point = static_cast<uint64_t>(static_cast<uint32_t>(std::lround(y))) << 32 |
-                           static_cast<uint32_t>(std::lround(x));
+    const uint64_t point = touch_position(x, y);
     if (action == AMOTION_EVENT_ACTION_DOWN) {
         g_input.touch_start = point;
         g_input.touch_last = point;
@@ -636,7 +607,7 @@ int32_t on_input(android_app* app, AInputEvent* event) {
         if (!bit) return 0;
         if (AKeyEvent_getAction(event) == AKEY_EVENT_ACTION_DOWN) {
             g_key_buttons |= bit;
-            latch(bit);
+            latch(g_input, bit);
         }
         else if (AKeyEvent_getAction(event) == AKEY_EVENT_ACTION_UP)
             g_key_buttons &= ~bit;
@@ -711,14 +682,7 @@ int32_t on_input(android_app* app, AInputEvent* event) {
         press(lt > set.trigger, AKEYCODE_BUTTON_L2, kZL);
         press(rt > set.trigger, AKEYCODE_BUTTON_R2, kZR);
         g_axis_forced = b & kStickDirs;  // (stick directions here are a hat or trigger mapped to one)
-        if (lx < -0.5f) b |= kStickLLeft;
-        if (lx > 0.5f) b |= kStickLRight;
-        if (ly < -0.5f) b |= kStickLUp;
-        if (ly > 0.5f) b |= kStickLDown;
-        if (rx < -0.5f) b |= kStickRLeft;
-        if (rx > 0.5f) b |= kStickRRight;
-        if (ry < -0.5f) b |= kStickRUp;
-        if (ry > 0.5f) b |= kStickRDown;
+        b |= stick_directions(lx, ly, rx, ry);
         g_axis_buttons = b;
         publish();
         return 1;
@@ -784,7 +748,7 @@ extern "C" JNIEXPORT void JNICALL Java_io_github_iamwilmar_mhriseport_GameActivi
                                                                                               jint sticks_on, jfloat lx,
                                                                                               jfloat ly, jfloat rx, jfloat ry) {
     const uint64_t now = static_cast<uint64_t>(buttons);
-    latch(now & ~g_touch_buttons.exchange(now));
+    latch(g_input, now & ~g_touch_buttons.exchange(now));
     const uint32_t on = static_cast<uint32_t>(sticks_on) & 3u;
     const uint32_t was = g_touch_sticks_on.exchange(on);
     const float v[4] = {lx, ly, rx, ry};
@@ -796,6 +760,18 @@ extern "C" JNIEXPORT void JNICALL Java_io_github_iamwilmar_mhriseport_GameActivi
         else if (was & (1u << (k / 2))) g_input.sticks[k] = g_pad_sticks[k].load();  // (soltado: vuelve el del mando)
     }
     publish();
+}
+
+// A mod being added: how far along (0..100, -1 done) and its stage, for the overlay's bar (hud.cpp)
+extern "C" JNIEXPORT void JNICALL Java_io_github_iamwilmar_mhriseport_GameActivity_nativeImportProgress(JNIEnv* env, jclass,
+                                                                                                       jint percent,
+                                                                                                       jstring stage) {
+    // (the overlay is in libnnsdk; before it's loaded there's no game to draw on, and nothing to do)
+    auto* show = reinterpret_cast<void (*)(int, const char*)>(nnsdk_symbol("nnsdk_import_progress"));
+    if (!show) return;
+    const char* text = stage ? env->GetStringUTFChars(stage, nullptr) : nullptr;
+    show(percent, text ? text : "");
+    if (text) env->ReleaseStringUTFChars(stage, text);
 }
 
 // Un toque que no es de ningún control, para el panel del HUD: en píxeles de la vista, que mide view_w x view_h
@@ -972,6 +948,31 @@ void request_settings() {
 // activity when it changes, and again every 40 ms while it's on: the vibration the activity starts is a short one, so it is
 // renewed, and a game that stops asking (paused, or the graph gone) lets it end by itself. The strength the player chose and
 // which motors there are is the activity's business (Rumble.java), so this sends the game's amplitudes as they are.
+// The GPU lost (nnsdk_gpu_lost: VK_ERROR_DEVICE_LOST in the renderer): the game can't draw anymore and would sit on
+// its loading screen. Once, the activity says so (GameActivity.gpuLost: restart, and what to try if it keeps
+// happening). Polled every second; the renderer's library may not be loaded yet at first.
+void* gpu_watch(void*) {
+    pthread_setname_np(pthread_self(), "GpuWatch");
+    int (*lost)() = nullptr;
+    for (;;) {
+        sleep(1);
+        if (!lost) lost = reinterpret_cast<int (*)()>(nnsdk_symbol("nnsdk_gpu_lost"));
+        if (!lost || lost() == 0) continue;
+        JNIEnv* env = nullptr;
+        JavaVMAttachArgs attach{JNI_VERSION_1_6, "GpuWatch", nullptr};
+        if (!g_activity || g_activity->vm->AttachCurrentThread(&env, &attach) != JNI_OK || !env) return nullptr;
+        jclass cls = env->GetObjectClass(g_activity->clazz);
+        jmethodID tell = cls ? env->GetMethodID(cls, "gpuLost", "()V") : nullptr;
+        if (env->ExceptionCheck()) env->ExceptionClear(), tell = nullptr;
+        if (tell) {
+            env->CallVoidMethod(g_activity->clazz, tell);
+            if (env->ExceptionCheck()) env->ExceptionClear();
+        }
+        g_activity->vm->DetachCurrentThread();
+        return nullptr;
+    }
+}
+
 void* rumble_pusher(void*) {
     pthread_setname_np(pthread_self(), "Rumble");
     JNIEnv* env = nullptr;
@@ -1102,6 +1103,8 @@ void android_main(android_app* app) {
     setenv("NIER_TRAZA_LIGERA", "1", 1);
     setenv("NIER_SONDA_MEMORIA", "", 1);  // DEPURACIÓN: "1": mide los límites del driver al arrancar  // DEPURACIÓN: trazas sin volcar render targets ni shaders
     std::string log = g_data + "/log.txt";
+    // The last run's log stays as log_prev.txt: after a crash, opening the game again no longer wipes the one that shows it
+    rename(log.c_str(), (g_data + "/log_prev.txt").c_str());
     if (freopen(log.c_str(), "w", stdout)) {
         // Por bloques: línea a línea, cada printf era una escritura en la SD. <datos>/verbose_log o <datos>/log_lines: línea
         // a línea (para leerlo en vivo, y lo último no se pierde si el proceso se cae).
@@ -1140,6 +1143,7 @@ void android_main(android_app* app) {
     {
         pthread_t thread;
         if (pthread_create(&thread, nullptr, rumble_pusher, nullptr) == 0) pthread_detach(thread);
+        if (pthread_create(&thread, nullptr, gpu_watch, nullptr) == 0) pthread_detach(thread);
     }
     if (const char* a = getenv("NIER_AUTOJUEGO"); a && *a) {
         pthread_t thread;

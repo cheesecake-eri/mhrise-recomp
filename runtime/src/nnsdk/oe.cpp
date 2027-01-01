@@ -7,7 +7,9 @@
 // y la imagen de copyright no tienen dónde ir.
 
 #include <sys/system_properties.h>
+#ifdef __ANDROID__
 #include <jni.h>
+#endif
 #include <unistd.h>
 #include <time.h>
 
@@ -27,10 +29,12 @@ nnsdk::ActivityState g_activity;
 
 nnsdk::ActivityState& nnsdk::activity_state() { return g_activity; }
 
+#ifdef __ANDROID__
 extern "C" JNIEXPORT void JNICALL Java_io_github_iamwilmar_mhriseport_GameActivity_00024RuntimeLifecycle_update(
     JNIEnv*, jclass, jboolean resumed, jboolean releasing_surface) {
     if (g_activity.update(resumed, releasing_surface)) nnsdk::update_audio_activity(resumed);
 }
+#endif
 
 namespace nn {
 namespace os {

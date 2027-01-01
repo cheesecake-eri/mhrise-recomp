@@ -105,6 +105,15 @@ local function describe(v)
     return (ok and td) and td:get_full_name() or "object"
   end
   if math.type(v) == "float" then return string.format("%.4f", v) end
+  if type(v) == "userdata" then  -- (Vector2f/3f/4f and Quaternion: their numbers, not where they sit)
+    local parts = {}
+    for _, axis in ipairs({"x", "y", "z", "w"}) do
+      local ok, c = pcall(function() return v[axis] end)
+      if not ok or type(c) ~= "number" then break end
+      parts[#parts + 1] = string.format("%.4f", c)
+    end
+    if #parts >= 2 then return "(" .. table.concat(parts, ", ") .. ")" end
+  end
   return tostring(v)
 end
 

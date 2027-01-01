@@ -13,6 +13,7 @@
 //        and none (on the coarsest, the best whole-texel offset within +-4), then a few steps of Lucas-Kanade against
 //        the template's own gradients (the inverse search) put it below a texel;
 //     2. a vector per texel (fg_densify): the patches that cover it, each weighted by how well it fits right there;
+//     3. (the finest level) the 3x3 median of each field (fg_median, Bloodframe's smoothing): no stray vectors;
 //   then each pixel of the picture between (fg_warp) follows both fields back to where it was in A and in B; a vector
 //   that the other field doesn't send back (forward-backward check) marks something covered or uncovered, and the
 //   colour comes from the frame that sees it. Where both agree, A and B averaged (bicubic samples, as sharp as the real
@@ -61,7 +62,7 @@ public:
     uint32_t sets() const override { return kSets; }
 
 private:
-    enum Pass { kLuma, kDown, kPatch, kDensify, kWarp, kPasses };
+    enum Pass { kLuma, kDown, kPatch, kDensify, kMedian, kWarp, kPasses };
     static constexpr int kLevels = 4;  // from the finest (1/2, 1/3 or 1/4 of the picture) down, halving (fewer if small)
     struct Pipeline {
         VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
@@ -70,7 +71,7 @@ private:
     };
     // Per parity of B's frame (n % 2): luma, the downs (level 1 up), and per way (0: A to B, 1: B to A) and level the
     // patch and densify passes; and the warp
-    static constexpr uint32_t kSets = 2 * (1 + kLevels + 2 * kLevels * 2 + 1);
+    static constexpr uint32_t kSets = 2 * (1 + kLevels + 2 * kLevels * 2 + 1) + 2;  // (+ the medians, one per way)
 
     void add(Image& image, VkExtent2D extent, VkFormat format, VkFormat view_format, VkImageUsageFlags usage,
              VkImageCreateFlags flags = 0);
@@ -93,13 +94,14 @@ private:
     VkSampler sampler_ = VK_NULL_HANDLE;
     VkDescriptorPool pool_ = VK_NULL_HANDLE;
     VkDescriptorSet luma_set_[2]{}, down_set_[2][kLevels]{}, patch_set_[2][2][kLevels]{}, dense_set_[2][2][kLevels]{},
-        warp_set_[2]{};
+        warp_set_[2]{}, median_set_[2]{};
     std::vector<Image*> all_;
     VkDeviceMemory memory_ = VK_NULL_HANDLE;
     VkDeviceSize bytes_ = 0;
 
     Image frames_[2], lum_[2][kLevels];             // the pictures and their luma levels, by parity
     Image patches_[2][kLevels], flows_[2][kLevels];  // by way (A to B, B to A) and level
+    Image smooth_[2];                                // the finest flows after the median, by way (what the warp reads)
     Image output_;
 };
 

@@ -24,6 +24,9 @@ class Generator {
 public:
     virtual ~Generator() = default;
     virtual const char* name() const = 0;
+    // One letter per generator, for the presenter to tell which one is running: the first of the name, unless two
+    // names share it (LSFG 3.x and 4.0)
+    virtual char kind() const { return name()[0]; }
     virtual bool initialized() const = 0;
     virtual void record_init(VkCommandBuffer cmd) = 0;
     virtual const Image& input(uint64_t n) const = 0;

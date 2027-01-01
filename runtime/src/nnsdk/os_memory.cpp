@@ -30,6 +30,7 @@
 #include "nnsdk/os.h"
 #include "nnsdk/types.h"
 #include "nnsdk/watch.h"
+#include "nnsdk/nvn/print_ahead.h"
 #include "nnsdk/ini.h"
 
 namespace nnsdk {
@@ -172,6 +173,7 @@ Result SetMemoryHeapSize(size_t size) {
         if (mprotect(reinterpret_cast<void*>(old_end), size - g_heap_size, PROT_READ | PROT_WRITE) != 0)
             return Result{kResultOutOfMemory};
         add_free(old_end, size - g_heap_size);
+        nvn::print_ahead::MemoryChange().set(g_base, size);
     } else if (size < g_heap_size) {
         // Solo si el último hueco cubre toda la cola que se quita.
         if (g_free.empty()) return Result{kResultBusy};
@@ -180,6 +182,8 @@ Result SetMemoryHeapSize(size_t size) {
         const uintptr_t start = last->first;
         g_free.erase(last);
         if (start < new_end) g_free[start] = new_end - start;
+        nvn::print_ahead::MemoryChange change;  // (its thread reads none of the heap while the tail goes)
+        change.set(g_base, size);
         discard(new_end, old_end - new_end);
         nnsdk::watch::heap_forget(new_end, old_end - new_end);
         mprotect(reinterpret_cast<void*>(new_end), old_end - new_end, PROT_NONE);

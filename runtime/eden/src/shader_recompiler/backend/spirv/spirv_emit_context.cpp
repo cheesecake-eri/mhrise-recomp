@@ -1450,7 +1450,10 @@ void EmitContext::DefineInputs(const IR::Program& program) {
     if (info.uses_local_invocation_id) {
         local_invocation_id = DefineInput(*this, U32[3], false, spv::BuiltIn::LocalInvocationId);
     }
-    if (info.uses_invocation_id) {
+    // A tessellation control shader indexes its per-vertex outputs by gl_InvocationID (OutputAccessChain) even when its
+    // code never reads it: MH Rise has small ones that only write outputs, and with no input defined the access chain
+    // got an invalid id and Sirit aborted the process.
+    if (info.uses_invocation_id || stage == Shader::Stage::TessellationControl) {
         invocation_id = DefineInput(*this, U32[1], false, spv::BuiltIn::InvocationId);
     }
     if (info.uses_invocation_info &&

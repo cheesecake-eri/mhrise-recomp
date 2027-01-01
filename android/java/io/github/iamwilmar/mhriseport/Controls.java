@@ -363,7 +363,7 @@ final class Controls {
         slide = o.optBoolean("slide", slide);
         stickPress = o.optBoolean("stickPress", stickPress);
         cameraSwipe = o.optBoolean("cameraSwipe", cameraSwipe);
-        swipeSpeed = clampInt(o.optInt("swipeSpeed", swipeSpeed), 25, 300);
+        swipeSpeed = clampInt(o.optInt("swipeSpeed", swipeSpeed), 25, 500);
         touchDeadzone = clampInt(o.optInt("touchDeadzone", touchDeadzone), 0, 50);
         org.json.JSONObject controls = o.getJSONObject("controls");
         for (Ctl c : Ctl.values()) {

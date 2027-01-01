@@ -28,12 +28,14 @@ void on_thread_start() {
 }  // namespace nnsdk
 
 namespace nnsdk {
-void start_cheats();  // cheats.cpp
+void start_cheats();       // cheats.cpp
+void start_cpu_profile();  // cpu_profile.cpp
 }
 
 extern "C" void nnsdk_attach(const NnsdkHost* host) {
     g_host = *host;
     nnsdk::start_cheats();
+    nnsdk::start_cpu_profile();
 }
 
 // El crt0 de cada módulo la llama desde DT_INIT con sus tablas; si no devuelve 1, el
@@ -55,7 +57,7 @@ extern "C" int __nnmusl_init_dso(uint64_t, uint64_t, uint64_t tdata, uint64_t td
     return 0;
 }
 
-extern "C" int* __errno_location() { return &errno; }
+extern "C" int* nngame___errno_location() { return &errno; }
 
 extern "C" [[noreturn]] void __assert_fail(const char* expr, const char* file, int line, const char* func) {
     fprintf(stdout, "assert del juego: %s (%s:%d, %s)\n", expr, file, line, func);
@@ -88,7 +90,11 @@ namespace {
 // La función de bionic que tapa una nuestra del mismo nombre (dlsym sobre libc.so, no sobre libnnsdk).
 template <typename F>
 F bionic(const char* name) {
+#ifdef __ANDROID__
     static void* libc = dlopen("libc.so", RTLD_NOW | RTLD_NOLOAD);
+#else
+    static void* libc = dlopen("libc.so.6", RTLD_NOW | RTLD_NOLOAD);
+#endif
     return reinterpret_cast<F>(dlsym(libc, name));
 }
 

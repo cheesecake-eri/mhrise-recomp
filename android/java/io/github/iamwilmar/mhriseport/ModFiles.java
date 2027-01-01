@@ -13,10 +13,13 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 // The mods folder, as Eden lays out a game's add-ons: <data>/mods/<name>/romfs/... (files that replace the game's,
 // fs.cpp) and <data>/mods/<name>/cheats/<build id>.txt (Atmosphere cheats, cheats.cpp). A folder whose name starts with
@@ -86,7 +89,7 @@ final class ModFiles {
         return deleteTree(m.dir);
     }
 
-    private static boolean deleteTree(File f) {
+    static boolean deleteTree(File f) {
         File[] kids = f.listFiles();
         if (kids != null)
             for (File k : kids) deleteTree(k);
@@ -206,7 +209,9 @@ final class ModFiles {
         File work = Files.createTempDirectory(mods.toPath(), ".import-").toFile();
         try {
             File archive = new File(work, "archive");
+            step("Copying " + filename, 1, "COPYING");
             Files.copy(source, archive.toPath());
+            step("Unpacking " + filename, 5, "UNPACKING");
             Map<String, File> files = ModArchive.unpack(archive, work);
             // A pack of mods (an archive of archives, as a Nexus collection or a shared folder comes, or several PC .pak
             // mods in folders of their own): each one its own
@@ -251,12 +256,108 @@ final class ModFiles {
         }
     }
 
-    static volatile File lastImported;  // (what the last import made: GameActivity says whether it needs a restart)
+    // REFramework plugins the port does the work of itself: Quest Loader (quest_loader.cpp; quest icon mappings too) and
+    // FirstNatives (it lets the PC game read a mod's new files from loose natives folders; here they're packed into the
+    // patch .pak instead)
+    static final Set<String> BUILT_IN_PLUGINS =
+            new HashSet<>(Arrays.asList("risequestloader.dll", "firstnatives.dll", "valor_file_manager.dll"));
+
+    // Mods whose own plugin copies their game files into natives/ while the game runs (Valor Long Sword's
+    // valor_file_manager.dll copies valor/natives_backup/ there when the mod is on, for FirstNatives to read): the port
+    // can't run the plugin, so those files go in as the mod's natives/ from the start, converted like any PC files.
+    // Turning the mod off in the port's Mods menu takes them out, as turning it off in the mod's menu did on PC.
+    static final Map<String, String> FILE_MANAGER_FOLDERS = java.util.Collections.singletonMap("valor_file_manager.dll", "valor/natives_backup/");
+
+    static Map<String, File> fileManagerNatives(Map<String, File> files) {
+        String folder = null;
+        for (String n : files.keySet()) {
+            String l = n.toLowerCase(Locale.ROOT);
+            String f = FILE_MANAGER_FOLDERS.get(l.substring(l.lastIndexOf('/') + 1));
+            if (f != null) folder = f;
+        }
+        if (folder == null) return files;
+        boolean hasNatives = files.keySet().stream().anyMatch(n -> n.matches("(?i)(?:.*/)?natives/(?:stm|nsw)/.+"));
+        Map<String, File> out = new LinkedHashMap<>();
+        int moved = 0;
+        for (Map.Entry<String, File> e : files.entrySet()) {
+            String n = e.getKey(), l = n.toLowerCase(Locale.ROOT);
+            int at = l.indexOf(folder);
+            if (at >= 0 && (at == 0 || l.charAt(at - 1) == '/') && !hasNatives) {
+                out.put(n.substring(0, at) + "natives/" + n.substring(at + folder.length()), e.getValue());
+                moved++;
+            } else out.put(n, e.getValue());
+        }
+        if (moved > 0) android.util.Log.i("MHRisePort", "mod: " + moved + " files of " + folder + " taken as its natives/");
+        return out;
+    }
+
+    // An archive with only FirstNatives in it: nothing goes wrong, there's just nothing the port needs from it
+    static final class NothingToAdd extends IOException {
+        NothingToAdd() {
+            super("FirstNatives is built into the port: the files a mod adds go into the game's patch .pak when the mod "
+                    + "is added, where the game finds them. Add the mods that need it as they come");
+        }
+    }
+
+    static boolean onlyBuiltInPlugins(Collection<String> names) {
+        boolean any = false;
+        for (String n : names) {
+            String l = n.toLowerCase(Locale.ROOT);
+            if (!l.endsWith(".dll")) continue;
+            any = true;
+            if (!BUILT_IN_PLUGINS.contains(l.substring(l.lastIndexOf('/') + 1))) return false;
+        }
+        return any;
+    }
+
+    // The REFramework plugins (.dll) a mod brings, said in what the import tells: the built-in ones are done by the port,
+    // the others (Windows code) are left out
+    static String pluginNote(Collection<String> names) {
+        List<String> builtIn = new ArrayList<>(), other = new ArrayList<>();
+        for (String n : names) {
+            String l = n.toLowerCase(Locale.ROOT);
+            if (!l.endsWith(".dll")) continue;
+            String base = n.substring(n.lastIndexOf('/') + 1);
+            (BUILT_IN_PLUGINS.contains(base.toLowerCase(Locale.ROOT)) ? builtIn : other).add(base);
+        }
+        String note = "";
+        if (!builtIn.isEmpty()) note += " (" + String.join(", ", builtIn) + ": built into the port)";
+        if (!other.isEmpty()) note += " (" + String.join(", ", other) + " left out: Windows plugins can't run here)";
+        return note;
+    }
+
+    static volatile File lastImported;
+    // What a mod's import is doing now, for the screen while it runs (a big PC .pak takes minutes): null when idle;
+    // and how far along it is, 0..100, also drawn on the overlay as a bar (hud.cpp: import_progress)
+    static volatile String progress;
+    static volatile int percent = -1;
+
+    // A stage of the import: the words for the toast, how far along (0..100) and a short line for the overlay (its font
+    // has capitals and digits only)
+    static void step(String text, int at, String stage) {
+        progress = text;
+        if (at < percent && at >= 0 && percent >= 0 && text != null) at = percent;  // (never backwards)
+        percent = at;
+        try {
+            GameActivity.nativeImportProgress(at, stage == null ? "" : stage);
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+    }
+
+    static void done() {
+        progress = null;
+        percent = -1;
+        try {
+            GameActivity.nativeImportProgress(-1, "");
+        } catch (UnsatisfiedLinkError ignored) {
+        }
+    }  // (what the last import made: GameActivity says whether it needs a restart)
 
     static String installUnpacked(Map<String, File> files, String filename, File data, File work, String kind)
             throws IOException {
         File dest = freeDir(data, folderName(filename, "Mod"));
         lastImported = dest;
+        files = fileManagerNatives(files);
         File staged = new File(work, "ready");
         Files.createDirectory(staged.toPath());
         // A .pak on its own (not in a romfs folder) is told apart by what's in it. A Switch one holds the Switch game's
@@ -280,6 +381,7 @@ final class ModFiles {
                 throw new IOException("more than one .pak, not all PC ones. Add each Switch .pak as a mod of its own");
             if (!pcPaks.isEmpty())
                 try {
+                    step("Reading the PC .pak", 15, "READING PAK");
                     files.putAll(PcPak.unpack(pcPaks, data, work));
                 } catch (PcPak.Unknown e) {
                     if (kind == null) throw e;
@@ -318,6 +420,15 @@ final class ModFiles {
                 description += " (" + PcPrefabs.dropped + " PC prefab" + (PcPrefabs.dropped == 1 ? "" : "s")
                         + " left out: they don't work on the Switch" + (PcPrefabs.moved > 0 ? "; " + PcPrefabs.moved
                         + " model files moved to the folder the prefab named" : "") + ")";
+            description += PcLooseMod.unconvertedNote();
+            if (!PcLooseMod.failed.isEmpty() || !PcLooseMod.unconverted.isEmpty()) {
+                // (all of them, in the mod's folder: the toast only has room for one)
+                StringBuilder left = new StringBuilder("Files of this mod left out when it was added:\n\n");
+                for (Map.Entry<String, Integer> k : PcLooseMod.unconverted.entrySet())
+                    left.append("no converter yet: ").append(k.getKey()).append(" x").append(k.getValue()).append('\n');
+                for (String f : PcLooseMod.failed) left.append("failed: ").append(f).append('\n');
+                Files.write(new File(staged, "left out.txt").toPath(), left.toString().getBytes(StandardCharsets.UTF_8));
+            }
             if (PcLooseMod.unmatched > 0)
                 description += " (" + PcLooseMod.unmatched + " class versions not found in the Switch game: a weapon "
                         + "or prefab may not load)";
@@ -339,6 +450,7 @@ final class ModFiles {
             description += (description.isEmpty() ? "" : ", ") + scripts + " Lua/data files";
         }
         if (quests > 0) description += (description.isEmpty() ? "" : ", ") + quests + " quest files";
+        description += pluginNote(files.keySet());
         Files.move(staged.toPath(), dest.toPath());
         return "\"" + dest.getName() + "\": " + description;
     }
@@ -447,6 +559,7 @@ final class ModFiles {
             if (pak) throw new IOException("a .pak next to other mod folders. Add the .pak mod and the rest separately");
             if (questLoader) throw new IOException("Quest Loader, which the port has built in: add the quest mods themselves "
                     + "in Mods & cheats → Custom quests");
+            if (plugin && onlyBuiltInPlugins(files.keySet())) throw new NothingToAdd();
             if (json) throw new IOException("no mod folders, only .json files. Quests? Add them in Mods & cheats → Custom quests");
             if (plugin) throw new IOException("a REFramework plugin (.dll): Windows code, which can't run on Android");
             throw new IOException("No natives/STM, romfs, exefs, cheats or natives folder");

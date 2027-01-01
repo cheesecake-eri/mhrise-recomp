@@ -81,8 +81,7 @@ void fire(lua_State *L, Phase phase, int index) {
   list(L);
   const int table = lua_gettop(L);
   const size_t count = lua_rawlen(L, table);
-  // The MOD UI puts each script's controls under a header with its name (a script that draws its own header too
-  // just gets nested in it); a closed header skips that script's drawing
+  // Collect all UI pages but run settings callbacks only for the selected script.
   std::string section;
   bool section_open = true;
   for (size_t k = 1; k <= count; ++k) {
@@ -98,6 +97,7 @@ void fire(lua_State *L, Phase phase, int index) {
       if (phase == Phase::Ui) {
         lua_rawgeti(L, record, 5);
         script = lua_tostring(L, -1);  // (stays valid: the record holds it)
+        if (!script || !*script) script = "Other scripts";
         lua_pop(L, 1);
         if (script && section != script) {
           section = script;

@@ -1,0 +1,31 @@
+#version 450
+// Built-in frame generation, 4b: the finest flow without its outliers, before the warp follows it. A vector whose
+// patches all fitted something else (a flat area, a repeating texture, a thin object) points far from its neighbours
+// and drags a speck of the picture with it; the median of the 3x3 around each texel, each component on its own, takes
+// it back to what the area around it does while keeping edges between two motions (a median moves no edge). The idea is
+// Bloodframe's (ducvd89/bloodframe, mako/smooth.comp, MIT); this one reads storage images, as the rest of the generator.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0, rgba16f) uniform readonly image2D src;
+layout(binding = 1, rgba16f) uniform writeonly image2D dst;
+// size: the level (the same for both images)
+layout(push_constant) uniform P { ivec2 size; ivec2 src_size; vec2 inv_src; int flags; int extra; float t; } p;
+
+vec2 v[9];
+
+// One compare-exchange of the median-of-9 network (19 of them), both components at once
+void order(int a, int b) {
+    vec2 low = min(v[a], v[b]);
+    v[b] = max(v[a], v[b]);
+    v[a] = low;
+}
+
+void main() {
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    if (q.x >= p.size.x || q.y >= p.size.y) return;
+    for (int y = 0; y < 3; y++)
+        for (int x = 0; x < 3; x++) v[y * 3 + x] = imageLoad(src, clamp(q + ivec2(x - 1, y - 1), ivec2(0), p.size - 1)).xy;
+    order(1, 2); order(4, 5); order(7, 8); order(0, 1); order(3, 4); order(6, 7); order(1, 2); order(4, 5); order(7, 8);
+    order(0, 3); order(5, 8); order(4, 7); order(3, 6); order(1, 4); order(2, 5); order(4, 7); order(4, 2); order(6, 4);
+    order(4, 2);
+    imageStore(dst, q, vec4(v[4], 0.0, 0.0));
+}

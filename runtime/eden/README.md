@@ -22,6 +22,8 @@ This project's changes, on top of that commit:
   triangle edges.
 - Qualcomm: an `OpReturn` in place of `OpUnreachable` where its driver mis-optimises.
 - Shared memory in the entry point's interface only where SPIR-V 1.4+ asks for it.
+- Tessellation control: `gl_InvocationID` is always defined, since per-vertex output stores index by it even in
+  shaders that never read it (without it Sirit aborted on an invalid id).
 - `RuntimeInfo::generic_input_w_one`: generics read from a four-component format that stands in for a
   three-component one the driver can't fetch (`nvn::vertex_input`); their w reads as 1.
 

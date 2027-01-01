@@ -110,7 +110,30 @@ struct File {
     int fd;
     int mode;
     std::string path;  // DEPURACIÓN: para fs_trace
+    // A mod's .pak (a converted PC mod's patch_NNN.pak): its entries by data offset (the two path hashes, lower-case
+    // and upper-case), so its reads can say which of the mod's files the game takes (mod_pak_reads)
+    std::map<uint64_t, std::pair<uint32_t, uint32_t>> entries;
+    std::set<uint64_t> told;
 };
+
+// A mod pak's table (RE Engine KPKA, version 4: a 16-byte header, then 48 bytes an entry: the hash of the lower-case
+// path, of the upper-case one, offset, compressed and real size, attributes, checksum). Only an unencrypted table.
+void read_mod_pak(File& f) {
+    struct Header { uint32_t magic, version, count, reserved; } h{};
+    if (pread(f.fd, &h, sizeof h, 0) != sizeof h || h.magic != 0x414b504b || (h.version & 0xff) != 4 || h.count > 200000)
+        return;
+    std::vector<uint8_t> t(size_t{h.count} * 48);
+    if (pread(f.fd, t.data(), t.size(), sizeof h) != static_cast<ssize_t>(t.size())) return;
+    for (uint32_t k = 0; k < h.count; k++) {
+        uint32_t lo, hi;
+        uint64_t offset;
+        memcpy(&lo, &t[k * 48], 4);
+        memcpy(&hi, &t[k * 48 + 4], 4);
+        memcpy(&offset, &t[k * 48 + 8], 8);
+        f.entries[offset] = {lo, hi};
+    }
+    printf("[fs] pak de mod %s: %u archivos; se dice cuáles lee el juego\n", f.path.c_str(), h.count);
+}
 struct Directory {
     std::vector<DirectoryEntry> entries;
     size_t next = 0;
@@ -352,7 +375,10 @@ Result OpenFile(FileHandle* out, const char* path, int mode) {
     int fd = p.empty() ? -1 : open(p.c_str(), (writing ? O_RDWR : O_RDONLY) | O_CLOEXEC);
     log_open(path, fd >= 0);
     if (fd < 0) return p.empty() ? kPathNotFound : from_errno();
-    out->handle = new File{fd, mode, path};
+    auto* file = new File{fd, mode, path};
+    if (!writing && p.find("/mods/") != std::string::npos && p.size() > 4 && p.compare(p.size() - 4, 4, ".pak") == 0)
+        read_mod_pak(*file);
+    out->handle = file;
     return ResultSuccess;
 }
 void CloseFile(FileHandle h) {
@@ -381,6 +407,16 @@ Result ReadFile(size_t* out, FileHandle h, int64_t offset, void* buffer, size_t 
         done += n;
     }
     if (out) *out = done;
+    if (auto* f = static_cast<File*>(h.handle); !f->entries.empty()) {
+        // The entry this read starts in (the game reads an entry from its offset, maybe in pieces)
+        auto it = f->entries.upper_bound(static_cast<uint64_t>(offset));
+        if (it != f->entries.begin()) {
+            --it;
+            if (f->told.insert(it->first).second && f->told.size() <= 400)
+                printf("[fs] el juego lee del pak del mod el archivo de hash %08x/%08x (offset %#llx)\n", it->second.first,
+                       it->second.second, static_cast<unsigned long long>(it->first));
+        }
+    }
     // DEPURACIÓN: <datos>/fs_trace registra las primeras lecturas (ruta, offset, tamaño, leído y un hash del
     // contenido) para compararlas con el archivo de verdad en el Mac.
     static std::atomic<int> traced{0};

@@ -63,6 +63,8 @@ if [ "$LUA_LAB" = 1 ]; then NOTICE_ARGS+=("$BUILD/_deps"); fi
 python3 "$ROOT/tools/apk_notices.py" "$STAGE/assets/licenses" "${NOTICE_ARGS[@]}"
 # How the app knows it has the Lua runtime (GameActivity.luaBuild)
 if [ "$LUA_LAB" = 1 ]; then echo 1 > "$STAGE/assets/lua_build"; fi
+# Lua libraries PC mods require, copied into the app's files at start (BuiltInLua.java): yun-wulian's yun_modules
+if [ "$LUA_LAB" = 1 ]; then cp -r "$ROOT/android/assets/lua" "$STAGE/assets/"; fi
 # The Citrus curves for Steam saves (SaveData.java)
 cp "$ROOT/android/assets/citrus_curves.bin" "$STAGE/assets/"
 "$BT/aapt2" compile --dir "$ROOT/android/res" -o "$STAGE/res.zip"

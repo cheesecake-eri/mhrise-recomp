@@ -11,6 +11,8 @@
 
 #include "nnsdk/nvn/lsfg/chain.h"
 
+#include <cstddef>
+
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -415,7 +417,7 @@ bool Chain::build_images(std::string* why) {
     ubo_stride_ = (sizeof(Constants) + align - 1) / align * align;
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bi.size = ubo_stride_ * kUboCount;
-    bi.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+    bi.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;  // (write_time)
     if (VkResult r = vkCreateBuffer(c->device, &bi, nullptr, &ubo_); r != VK_SUCCESS)
         return fail(std::string("vkCreateBuffer: ") + vk_result_name(r));
     VkMemoryRequirements req;
@@ -693,8 +695,29 @@ void Chain::record_init(VkCommandBuffer cmd) {
     initialized_ = true;
 }
 
+// The timestamps of the constants, written in the command buffer (vkCmdUpdateBuffer) rather than through the mapping:
+// in GPU order with what reads them, so the presenter never waits on the CPU for the last generation to be done before
+// the next picture's time (3x and 4x waited twice per real frame). The barrier before covers the earlier submits'
+// reads (same queue: their work is in its first scope).
+void Chain::write_time(VkCommandBuffer cmd) const {
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_UNIFORM_READ_BIT;
+    mb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr,
+                         0, nullptr);
+    for (int v = 0; v < kUboCount; v++) {
+        if (v == kUboMipmaps) continue;
+        vkCmdUpdateBuffer(cmd, ubo_, v * ubo_stride_ + offsetof(Constants, timestamp), sizeof(float), &time_);
+    }
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_UNIFORM_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr,
+                         0, nullptr);
+}
+
 void Chain::record_shared(VkCommandBuffer cmd, uint64_t n) const {
     const Pipelines& p = *pipelines_;
+    write_time(cmd);
     using namespace shader;
     run(cmd, p.get(kMipmaps), mip_sets_[n % 2], flow_extent_, 6);
     for (int stage = 0; stage < kAlphaStages; stage++) {  // cada etapa en los siete niveles, con una barrera
@@ -731,19 +754,15 @@ void Chain::dispatch_delta(VkCommandBuffer cmd, int j, uint64_t n) const {
 }
 
 // Every variant but the mipmaps' carries the generated picture's time: 0.5 for 2x, k / m for the k-th of m - 1
+// (in what's recorded from now on: write_time)
 bool Chain::set_time(float t) {
-    if (!ubo_mapped_) return false;
-    if (t == time_) return true;
-    for (int v = 0; v < kUboCount; v++) {
-        if (v == kUboMipmaps) continue;
-        Constants* k = reinterpret_cast<Constants*>(ubo_mapped_ + v * ubo_stride_);
-        k->timestamp = t;
-    }
+    if (!ubo_) return false;
     time_ = t;
     return true;
 }
 
 void Chain::record_generate(VkCommandBuffer cmd, uint64_t n) const {
+    write_time(cmd);
     for (int i = 0; i < kMipLevels; i++) {
         dispatch_gamma(cmd, i, n);
         if (i >= kFirstDeltaLevel) dispatch_delta(cmd, i - kFirstDeltaLevel, n);

@@ -22,6 +22,17 @@ clone SPIRV-Headers https://github.com/KhronosGroup/SPIRV-Headers.git vulkan-sdk
 rmdir "$TP/sirit/externals/SPIRV-Headers" 2> /dev/null || true
 [ -e "$TP/sirit/externals/SPIRV-Headers" ] || ln -s ../../SPIRV-Headers "$TP/sirit/externals/SPIRV-Headers"
 
+# Linux has no NDK to take SPIRV-Tools from: the same release from its repository, with the SPIRV-Headers its DEPS names.
+if [ "$(uname -s)-$(uname -m)" = Linux-aarch64 ]; then
+  clone SPIRV-Tools https://github.com/KhronosGroup/SPIRV-Tools.git v2022.4
+  if [ ! -d "$TP/SPIRV-Tools/external/spirv-headers" ]; then
+    git init -q "$TP/SPIRV-Tools/external/spirv-headers"
+    git -C "$TP/SPIRV-Tools/external/spirv-headers" fetch -q --depth 1 https://github.com/KhronosGroup/SPIRV-Headers.git \
+      85a1ed200d50660786c1a88d9166e871123cce39
+    git -C "$TP/SPIRV-Tools/external/spirv-headers" checkout -q FETCH_HEAD
+  fi
+fi
+
 # Official Boost 1.92.0: only each module's headers (everything used is header-only).
 if [ ! -d "$TP/boost" ]; then
   tmp="$TP/boost-dl"
