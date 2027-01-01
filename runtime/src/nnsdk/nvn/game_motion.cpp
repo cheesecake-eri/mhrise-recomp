@@ -21,13 +21,16 @@ constexpr uint64_t kNone = ~0ull;
 // A picture is made from the last two frames at the latest two after they were drawn (the Presenter's own queue)
 constexpr int kKept = 4;
 constexpr uint64_t kRetireFrames = 120;  // until what a replaced size used goes: the GPU is long done with it
-constexpr VkFormat kPicture = VK_FORMAT_B10G11R11_UFLOAT_PACK32, kMotion = VK_FORMAT_R16G16B16A16_SFLOAT;
+// The scene is copied in as sRGB (the copy converts it, for free) and read as it's stored
+constexpr VkFormat kPicture = VK_FORMAT_R8G8B8A8_SRGB, kMotion = VK_FORMAT_R16G16B16A16_SFLOAT;
 
 struct Params {  // shaders/game_motion.glsl
     float reproject[16];
     int32_t size[2], picture[2];
     float t;
-    int32_t pad[3];
+    int32_t phase;
+    uint32_t turn;
+    int32_t pad;
 };
 static_assert(sizeof(Params) == 96);
 
@@ -47,6 +50,7 @@ struct Set {  // everything that depends on the sizes
     VkBuffer placed = VK_NULL_HANDLE;
     VkDeviceMemory placed_memory = VK_NULL_HANDLE;
     VkExtent2D size{}, picture{};
+    uint32_t turn = 0;  // whose texels the next ones in `placed` are (shaders/game_motion.glsl)
     bool fresh = true;  // (its images still to leave UNDEFINED)
 };
 
@@ -71,10 +75,10 @@ public:
         k.frame = frame;
         p.size[0] = static_cast<int32_t>(s.size.width), p.size[1] = static_cast<int32_t>(s.size.height);
 
-        VkImageCopy r{};
+        VkImageBlit r{};
         r.srcSubresource = r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        r.extent = {s.picture_size.width, s.picture_size.height, 1};
-        vkCmdCopyImage(cmd, s.picture, VK_IMAGE_LAYOUT_GENERAL, k.picture.image, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+        r.srcOffsets[1] = r.dstOffsets[1] = {int32_t(s.picture_size.width), int32_t(s.picture_size.height), 1};
+        vkCmdBlitImage(cmd, s.picture, VK_IMAGE_LAYOUT_GENERAL, k.picture.image, VK_IMAGE_LAYOUT_GENERAL, 1, &r, VK_FILTER_NEAREST);
         bind(cmd, kMotionPass, p, {s.velocity, s.depth}, k.motion.view);
         vkCmdDispatch(cmd, (s.size.width + 7) / 8, (s.size.height + 7) / 8, 1);
         barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
@@ -98,13 +102,23 @@ public:
         const auto next = [&] {
             barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
         };
-        vkCmdFillBuffer(cmd, set.placed, 0, VkDeviceSize{set.size.width} * set.size.height * 4, 0);
+        // (what made the last picture is done with the buffer)
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 0, nullptr);
+        const VkDeviceSize texels = VkDeviceSize{set.size.width} * set.size.height;
+        const uint32_t header[4] = {0, 1, 1, 0};
+        vkCmdUpdateBuffer(cmd, set.placed, 0, sizeof header, header);
+        p.turn = set.turn++ & 3;
+        if (p.turn == 0) vkCmdFillBuffer(cmd, set.placed, sizeof header, texels * 4, 0);
         next();
-        bind(cmd, kPlace, p, {kb.motion.view}, VK_NULL_HANDLE);
-        vkCmdDispatch(cmd, x, y, 1);
-        next();
+        for (p.phase = 0; p.phase < 2; p.phase++) {
+            bind(cmd, kPlace, p, {kb.motion.view}, VK_NULL_HANDLE);
+            vkCmdDispatch(cmd, x, y, 1);
+            barrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+                    VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
+        }
         bind(cmd, kFill, p, {}, VK_NULL_HANDLE);
-        vkCmdDispatch(cmd, x, y, 1);
+        vkCmdDispatchIndirect(cmd, set.placed, 0);
         next();
         bind(cmd, kWarp, p, {ka.picture.view, kb.picture.view, finished, ka.motion.view, kb.motion.view}, output);
         vkCmdDispatch(cmd, (size.width + 7) / 8, (size.height + 7) / 8, 1);
@@ -136,7 +150,7 @@ private:
                              nullptr);
     }
 
-    // One layout for the four: 0-4 read, 5 the image written, 6 where the pixels are put
+    // One layout for the four: 0-4 read, 5 the image written, 6 where the pixels are put and the list of the empty ones
     void bind(VkCommandBuffer cmd, Pass pass, const Params& p, std::initializer_list<VkImageView> read, VkImageView written) {
         VkDescriptorImageInfo info[6];
         const VkDescriptorBufferInfo placed{set_->placed, 0, VK_WHOLE_SIZE};
@@ -150,7 +164,7 @@ private:
             return w[n++];
         };
         for (VkImageView v : read) {
-            info[n] = {sampler_, v, VK_IMAGE_LAYOUT_GENERAL};
+            info[n] = {pass == kWarp && n < 2 ? picture_sampler_ : sampler_, v, VK_IMAGE_LAYOUT_GENERAL};
             const VkDescriptorImageInfo* at = &info[n];
             add(n, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER).pImageInfo = at;
         }
@@ -172,6 +186,11 @@ private:
         si.magFilter = si.minFilter = VK_FILTER_LINEAR;
         si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         if (vkCreateSampler(c->device, &si, nullptr, &sampler_) != VK_SUCCESS) return fail("vkCreateSampler");
+        VkFormatProperties fp{};
+        vkGetPhysicalDeviceFormatProperties(c->gpu, VK_FORMAT_R8G8B8A8_UNORM, &fp);
+        const VkBool32 cubic = c->filter_cubic && (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_CUBIC_BIT_EXT) != 0;
+        if (cubic) si.magFilter = si.minFilter = VK_FILTER_CUBIC_EXT;  // (else the shader does it from five reads)
+        if (vkCreateSampler(c->device, &si, nullptr, &picture_sampler_) != VK_SUCCESS) return fail("vkCreateSampler");
         VkDescriptorSetLayoutBinding b[7];
         for (uint32_t i = 0; i < 7; i++)
             b[i] = {i, i < 5 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : i < 6 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
@@ -203,6 +222,9 @@ private:
             ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
             ci.stage.module = module;
             ci.stage.pName = "main";
+            const VkSpecializationMapEntry entry{0, 0, sizeof cubic};
+            const VkSpecializationInfo spec{1, &entry, sizeof cubic, &cubic};
+            if (i == kWarp) ci.stage.pSpecializationInfo = &spec;
             ci.layout = layout_;
             const VkResult r = vkCreateComputePipelines(c->device, VK_NULL_HANDLE, 1, &ci, nullptr, &pipeline_[i]);
             vkDestroyShaderModule(c->device, module, nullptr);
@@ -233,6 +255,11 @@ private:
         ii.samples = VK_SAMPLE_COUNT_1_BIT;
         ii.tiling = VK_IMAGE_TILING_OPTIMAL;
         ii.usage = usage | VK_IMAGE_USAGE_SAMPLED_BIT;
+        const VkFormat both[2] = {VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_R8G8B8A8_UNORM};
+        VkImageFormatListCreateInfo fl{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};
+        fl.viewFormatCount = 2, fl.pViewFormats = both;
+        if (format == kPicture && vk()->image_format_list) ii.pNext = &fl;  // (or the driver can't keep it compressed)
+        if (format == kPicture) ii.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
         if (vkCreateImage(d, &ii, nullptr, &i.image) != VK_SUCCESS) return false;
         VkMemoryRequirements req;
         vkGetImageMemoryRequirements(d, i.image, &req);
@@ -240,7 +267,7 @@ private:
         VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
         vi.image = i.image;
         vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        vi.format = format;
+        vi.format = format == kPicture ? VK_FORMAT_R8G8B8A8_UNORM : format;
         vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         return vkCreateImageView(d, &vi, nullptr, &i.view) == VK_SUCCESS;
     }
@@ -271,8 +298,8 @@ private:
             ok = ok && make(k.picture, n.picture, kPicture, VK_IMAGE_USAGE_TRANSFER_DST_BIT) && make(k.motion, n.size, kMotion, VK_IMAGE_USAGE_STORAGE_BIT);
         if (ok) {
             VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-            bi.size = VkDeviceSize{n.size.width} * n.size.height * 4;
-            bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            bi.size = 16 + VkDeviceSize{n.size.width} * n.size.height * 8;  // (its header, the texels, the list)
+            bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
             ok = vkCreateBuffer(vk()->device, &bi, nullptr, &n.placed) == VK_SUCCESS;
         }
         if (ok) {
@@ -306,7 +333,7 @@ private:
 
     std::mutex m_;
     bool failed_ = false;
-    VkSampler sampler_ = VK_NULL_HANDLE;
+    VkSampler sampler_ = VK_NULL_HANDLE, picture_sampler_ = VK_NULL_HANDLE;  // (the second: gm_warp's, for the two scenes)
     VkDescriptorSetLayout set_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout layout_ = VK_NULL_HANDLE;
     VkPipeline pipeline_[kPasses] = {};

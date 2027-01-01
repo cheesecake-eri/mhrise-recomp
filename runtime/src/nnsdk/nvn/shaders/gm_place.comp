@@ -1,25 +1,37 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 // Frame generation from the game's own motion, 2: every pixel of B put where it is at time t, on its way from A. Where
-// several land on one, the nearest stays.
+// several land on one, the nearest stays. Twice: first all of them just written, in any order (an atomic for each took twice
+// as long); then those that find one farther than them put that right, the few atomics it takes. Nothing lands the second
+// time where nothing did the first, so that's when the empty ones are listed for gm_fill.
+#define PLACED
 #include "game_motion.glsl"
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform sampler2D motion;
-layout(binding = 6, std430) buffer Placed { uint placed[]; };
 
 void main() {
     const ivec2 at = ivec2(gl_GlobalInvocationID.xy);
     if (any(greaterThanEqual(at, p.size))) return;
+    if (p.phase == 1 && key_of(cell(at)) == 0u) {
+        const uint n = atomicAdd(holes, 1u);
+        if ((n & 63u) == 0u) atomicAdd(groups_x, 1u);
+        texel[p.size.x * p.size.y + n] = uint(at.y) << 16 | uint(at.x);
+    }
     const vec3 m = texelFetch(motion, at, 0).xyz;
     const vec2 to = m.xy * (1.0 - p.t);
     if (any(greaterThan(abs(to), vec2(float(kReach - 1))))) return;
     const ivec2 whole = ivec2(floor(to));
     const vec2 part = to - vec2(whole);
-    const uint depth = depth_key(m.z) << 22;
+    const uint depth = depth_key(m.z);
     for (int k = 0; k < 4; k++) {  // the texels it covers a fifth of or more
         const ivec2 corner = ivec2(k & 1, k >> 1), offset = whole + corner, q = at + offset;
         const vec2 share = mix(1.0 - part, part, vec2(corner));
         if (share.x * share.y < 0.2 || any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, p.size))) continue;
-        atomicMax(placed[q.y * p.size.x + q.x], depth | uint(offset.x + 512) << 10 | uint(offset.y + 512));
+        const uint key = make_key(depth, offset);
+        const int c = cell(q);
+        if (p.phase == 0)
+            texel[c] = key;
+        else if (texel[c] < key)
+            atomicMax(texel[c], key);
     }
 }

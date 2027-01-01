@@ -421,6 +421,10 @@ bool create(VkContext& c, bool system_driver) {
         device_ext.push_back(VK_EXT_SAMPLER_FILTER_MINMAX_EXTENSION_NAME);
         c.filter_minmax = true;
     }
+    if (has_ext(VK_EXT_FILTER_CUBIC_EXTENSION_NAME)) {
+        device_ext.push_back(VK_EXT_FILTER_CUBIC_EXTENSION_NAME);
+        c.filter_cubic = true;
+    }
     if (has_ext(VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME)) {  // (format_lists, executor.cpp)
         device_ext.push_back(VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME);
         c.image_format_list = true;
@@ -432,7 +436,7 @@ bool create(VkContext& c, bool system_driver) {
     if (r != VK_SUCCESS && device_ext.size() > 1) {  // sin las opcionales, antes que no arrancar
         NVN_LOG("vkCreateDevice con extensiones opcionales: %s; sin ellas\n", vk_result_name(r));
         c.store_op_none = c.display_timing = c.push_descriptor = false;
-        c.nonuniform_sampled = c.custom_border_color = c.filter_minmax = c.image_format_list = false;
+        c.nonuniform_sampled = c.custom_border_color = c.filter_minmax = c.filter_cubic = c.image_format_list = false;
         float16.shaderFloat16 = VK_FALSE;
         draw_indirect_count = false;
         dci.pNext = nullptr;
