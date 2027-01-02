@@ -66,6 +66,7 @@ constexpr uint64_t kRetireWaitNs = 50'000'000;   // al apagar: espera acotada an
 constexpr uint64_t kWarmFrames = 3;              // se genera desde el 4.º frame seguido: beta lee 3 de historia
 constexpr auto kHoldSubmits = std::chrono::milliseconds(4);
 constexpr double kHitchMs = 100.0;               // un hueco así (carga, tirón): no se interpola a través de él
+constexpr auto kHitchHold = std::chrono::milliseconds(200);  // and this long without generating after it (plus kWarmFrames)
 constexpr double kTooFastMs = 25.0;              // el juego presenta a más de ~40 fps: no cabe un frame generado
 
 double ms_between(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); }
@@ -103,7 +104,7 @@ struct Slot {
 class FrameGen {
 public:
     uint32_t swapchain_images(const VkSurfaceCapabilitiesKHR& caps);
-    void present(Window& w, Texture* t, const PresentSource* source, uint64_t frame);
+    void present(Window& w, Texture* t, const PresentSource* source, uint64_t frame, Ask ask);
     void prepare(Window& w, const PresentSource& source);
     void handed_over(bool given) {
         std::lock_guard lock(state_m_);
@@ -869,7 +870,7 @@ void FrameGen::prepare(Window& w, const PresentSource& source) {
     probe::add(probe::kNpuEarly, 0);
 }
 
-void FrameGen::present(Window& w, Texture* t, const PresentSource* source, uint64_t frame) {
+void FrameGen::present(Window& w, Texture* t, const PresentSource* source, uint64_t frame, Ask ask) {
     std::unique_lock state_lock(state_m_);
     const bool on = NVN_FLAG("lsfg");
     game_motion::want(on && state_ != State::Failed && wanted_kind() == 'G');
@@ -1004,7 +1005,7 @@ void FrameGen::present(Window& w, Texture* t, const PresentSource* source, uint6
         warm_ = 0;
         return;
     }
-    if (dt > kHitchMs) hold_until_ = now + std::chrono::seconds(1);
+    if (dt > kHitchMs) hold_until_ = now + kHitchHold;
     if (now < hold_until_) {
         skip_hold_++;
         probe::add(probe::kGenHitch, 0);
@@ -1122,6 +1123,7 @@ void FrameGen::present(Window& w, Texture* t, const PresentSource* source, uint6
         pi.pNext = &times;
     }
     const int64_t queued_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
+    if (ask && !target && m <= 2 && c->display_timing) when.desiredPresentTime = static_cast<uint64_t>(ask(when.presentID, queued_ns, vblank));
     VkResult r = queue_present(pi);
     if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR && r != VK_ERROR_OUT_OF_DATE_KHR)
         return disable(std::string("vkQueuePresentKHR: ") + vk_result_name(r));
@@ -1244,9 +1246,9 @@ void handed_over(bool given) { g_framegen.handed_over(given); }
 void presented(VkFence done) { g_framegen.presented(done); }
 void wait_presented() { g_framegen.wait_presented(); }
 
-int64_t present_generated(Window& w, Texture* t, uint32_t* id, const PresentSource* source, uint64_t frame) {
+int64_t present_generated(Window& w, Texture* t, uint32_t* id, const PresentSource* source, uint64_t frame, Ask ask) {
     const uint64_t before = g_framegen.generated();
-    g_framegen.present(w, t, source, frame);
+    g_framegen.present(w, t, source, frame, ask);
     if (g_framegen.generated() == before) return 0;
     if (id) *id = g_framegen.last_id();
     return g_framegen.last_present_ns();

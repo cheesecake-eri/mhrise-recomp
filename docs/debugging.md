@@ -16,6 +16,8 @@
   (`pipelines del driver`), shaders translated, copies to mirrors (`copia a espejos`), texture uploads.
 - **`perfil …`** (only with `perf_stats` or `verbose_log`): where the executor's time goes per frame (textures,
   pipeline, descriptors, state, vertices, draw), compute work, write-backs (`devueltos de overlays`, `entregados`).
+- **`ready margin …, screen times: …`** (`perf_stats` with frame generation on): when each picture was handed over and when the screen
+  showed it, one row per real frame. What the numbers are is above `ScreenTimes` in `window.cpp`.
 - Crashes print the registers, `main+offset` addresses and a backtrace.
 
 `verbose_log` writes line by line (so nothing is lost if it crashes) and adds a watchdog that prints every thread's

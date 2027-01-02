@@ -14263,11 +14263,11 @@ void Executor::report_probe(double frames, double timed) {
                 NVN_FLAG("no_direct_framegen") ? " (no_direct_framegen)" : "");
         NVN_LOG("probe generated pictures (per 100 real frames): %.0f made (%.2f ms of GPU each, longest %.2f); none for %.0f warming up, "
                 "%.0f after a hitch, %.0f pace, %.0f GPU busy, %.0f no screen image; %.0f from the game's own motion. On screen: %.0f timed, %.1f ms after their present "
-                "(longest %.1f), %.0f never seen; the real one %.1f ms after the generated one (longest %.1f) and %.1f ms after its frame was "
+                "(longest %.1f), %.0f never seen (%.0f real ones); the real one %.1f ms after the generated one (longest %.1f) and %.1f ms after its frame was "
                 "done with (longest %.1f)\n", percent(probe::kGenMade), each(probe::kGenGpu), got[probe::kGenGpu].worst,
                 percent(probe::kGenWarming), percent(probe::kGenHitch), percent(probe::kGenPace), percent(probe::kGenBusy),
                 percent(probe::kGenNoImage), percent(probe::kGenGame), percent(probe::kSeenGenerated), each(probe::kSeenGenerated), got[probe::kSeenGenerated].worst,
-                percent(probe::kSeenDropped), each(probe::kSeenGap), got[probe::kSeenGap].worst, each(probe::kSeenReal),
+                percent(probe::kSeenDropped), 100.0 * ms(probe::kSeenRealDropped), each(probe::kSeenGap), got[probe::kSeenGap].worst, each(probe::kSeenReal),
                 got[probe::kSeenReal].worst);
         if (got[probe::kNpuCall].n > 0)
             NVN_LOG("probe NPU (ms each): %.2f for the GPU to finish the picture (longest %.1f) + %.2f the call (longest %.1f), %.2f of it "

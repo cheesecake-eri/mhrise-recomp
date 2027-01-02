@@ -65,6 +65,7 @@ enum Wait {
     kSeenGap,        // the real one, after the generated one before it
     kSeenReal,       // the real one, after NvnSubmit was done with its frame
     kSeenDropped,    // (counted) generated pictures that were never on screen
+    kSeenRealDropped,  // (1 ms for each) and real ones
     // The game's threads
     kGamePresent,    // two frames queued already
     kGameSyncReplay, // a sync of a submission the executor hasn't replayed

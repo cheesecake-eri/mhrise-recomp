@@ -23,7 +23,8 @@ A trace of a village frame (Debug → Capture this frame) shows this order:
 5. **Transparent and effects passes:** particles, smoke and water, into a buffer reduced by `ReducedTransparentBuffer`.
 6. **Temporal antialiasing:** one full screen draw (pixel `63bf3e9bacc382e2`) that reads the scene, the velocity, the depth
    and last frame's result, then a texel for texel copy of it (`6165571141ad5e15`) for the next frame. The port's motion
-   blur (`motion_blur.h`) runs right after that copy. Effects write no velocity.
+   blur (`motion_blur.h`) runs right after that copy. Effects write no velocity, some
+   swaying cloth (the village's banners) only the camera's, and a shadow has that of the ground it's on.
 7. **Post-processing:** a mip chain, bloom, auto exposure (compute), tone mapping. Then the UI at 1280x720, and the
    window texture.
 

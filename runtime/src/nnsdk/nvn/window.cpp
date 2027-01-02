@@ -362,6 +362,159 @@ int64_t live_margin_ns() {
     }
     return value;
 }
+// With perf_stats and frame generation: when each picture was handed over and when the screen showed it, one row per real
+// frame, for working on their pacing (an average hides what's uneven). In the log as "screen times": the frame and when
+// NvnSubmit was done with it (ms); then, in ms after that, the generated picture handed over, shown and the earliest it could
+// have been; and the real one handed over, asked for, shown and the earliest. -: none, or nothing heard of it.
+class ScreenTimes {
+public:
+    int64_t margin_ns = 0;  // (FrameSlots' after_ns)
+    void frame(uint64_t frame, int64_t done_ns, uint32_t generated_id, int64_t generated_ns) {
+        if (!NVN_FLAG("perf_stats") || !NVN_FLAG("lsfg")) return;
+        Row& r = rows_[next_++ % kRows];
+        if (r.done) write(r);
+        r = {};
+        r.frame = frame, r.done = done_ns;
+        if (generated_ns) r.id = generated_id, r.at[kGenerated] = generated_ns;
+    }
+    void real(int64_t done_ns, int64_t handed_ns, int64_t asked_ns) {
+        if (!next_) return;
+        Row& r = rows_[(next_ - 1) % kRows];
+        if (r.done == done_ns) r.at[kReal] = handed_ns, r.at[kRealAsked] = asked_ns;
+    }
+    void shown(uint32_t id, int64_t at, int64_t earliest) {
+        const bool real = !(id & 1);
+        for (Row& r : rows_)
+            if (r.id && r.id == (real ? id - 1 : id))
+                r.at[real ? kRealShown : kGeneratedShown] = at, r.at[real ? kRealEarliest : kGeneratedEarliest] = earliest;
+    }
+
+private:
+    enum { kGenerated, kGeneratedShown, kGeneratedEarliest, kReal, kRealAsked, kRealShown, kRealEarliest, kTimes };
+    static constexpr uint32_t kRows = 24;  // (what the screen showed is heard of some frames later)
+    struct Row {
+        uint64_t frame = 0;
+        int64_t done = 0, at[kTimes] = {};
+        uint32_t id = 0;
+    };
+    void write(const Row& r) {
+        char b[40];
+        snprintf(b, sizeof b, "%s%llu %.1f", line_.empty() ? "" : "; ", static_cast<unsigned long long>(r.frame), r.done / 1e6);
+        line_ += b;
+        for (const int64_t t : r.at) {
+            if (t) snprintf(b, sizeof b, " %.1f", (t - r.done) / 1e6);
+            else snprintf(b, sizeof b, " -");
+            line_ += b;
+        }
+        if (++in_line_ < 10) return;
+        NVN_LOG("ready margin %.1f ms, screen times: %s\n", margin_ns / 1e6, line_.c_str());
+        line_.clear();
+        in_line_ = 0;
+    }
+    Row rows_[kRows];
+    uint32_t next_ = 0;
+    int in_line_ = 0;
+    std::string line_;
+};
+ScreenTimes g_screen_times;
+
+// Frame generation's two pictures on refreshes of their own (2x without a target). A picture is shown at the first refresh at or
+// after the time it asks for, and if two come to the same one the newest wins. Asking only for the real one, by the generated
+// one's average delay, put that time right at a refresh's edge: half a millisecond after it, and the real picture went a refresh
+// later, where the next generated one took its place. Half of the real pictures were never seen, for up to seconds on end: 30 a
+// second. So both ask, half a refresh before theirs, and each frame's refreshes go a frame after the last one's while the
+// pictures are ready for it. It costs about 12 ms of delay (<data>/no_frame_slots, live: as before).
+// On the presenting thread only.
+class FrameSlots {
+public:
+    // The generated picture `id` is about to be handed over: the time to ask for, 0 when there's nothing to go by yet.
+    // refresh: how long the screen's is; frame: how far apart real frames go
+    int64_t plan(uint32_t id, int64_t now, int64_t refresh, int64_t frame) {
+        Sent& s = sent_[id % kRing];
+        s = {id, now, 0, 0};
+        current_ = id;
+        real_ = 0;
+        if (refresh != refresh_) refresh_ = refresh, phase_ = last_ = 0, misfit_ = 0;
+        const int64_t each = (frame + refresh / 2) / refresh;  // refreshes a frame, and from the generated one to the real one
+        if (each < 2 || !phase_ || now - phase_ > kFreshNs || misfit_ > 8 || works_ < kWorks) return last_ = 0;
+        const int64_t gap = std::clamp<int64_t>((each + 1) / 2, 1, each - 1);
+        int64_t work[kWorks];
+        std::copy(work_, work_ + kWorks, work);
+        std::sort(work, work + kWorks);
+        const int64_t ready = now + std::min<int64_t>(work[kWorks * 4 / 5] + after_, 90'000'000);
+        const int64_t first = phase_ + (ready - phase_ + refresh - 1) / refresh * refresh;  // (phase_ is well before ready)
+        int64_t slot = first;
+        if (last_ && now - last_ < 4 * frame) {
+            const int64_t next = on_grid(last_ + each * refresh);
+            if (next > first - refresh / 2) {
+                slot = next;
+                early_ = next > first + refresh / 2 ? early_ + 1 : 0;
+                if (early_ > kEarly) slot -= refresh, early_ = 0;  // ready sooner for a while: the delay goes back down
+            } else {
+                early_ = 0;
+            }
+        }
+        last_ = s.slot = slot;
+        real_ = slot + gap * refresh - refresh / 2;
+        return slot - refresh / 2;
+    }
+    // The time to ask for the real picture behind generated one `id`; 0: no plan for it
+    int64_t real(uint32_t id) const { return id == current_ ? real_ : 0; }
+    // The real picture is being handed over, and so the GPU is done with the generated one (wait_presented)
+    void handed_real(uint32_t id, int64_t now) {
+        Sent& s = sent_[id % kRing];
+        if (s.id != id || s.done) return;
+        s.done = now;
+        work_[works_++ % kWorks] = now - s.ns;
+        if (works_ >= 2 * kWorks) works_ -= kWorks;
+    }
+    void shown(uint32_t id, int64_t at) {
+        if (at <= 0 || !refresh_) return;
+        if (phase_) {
+            const int64_t off = std::llabs(at - on_grid(at));
+            misfit_ = off > refresh_ / 4 ? std::min(misfit_ + 4, 40) : std::max(misfit_ - 1, 0);  // (not the rate we were told)
+        }
+        phase_ = std::max(phase_, at);
+        if (!(id & 1)) {  // a real one: was the generated one before it seen? If not, it wasn't ready for its refresh
+            const Sent& g = sent_[(id - 1) % kRing];
+            if (g.id == id - 1 && g.slot && seen_ < g.id) after_ = std::min<int64_t>(after_ + 500'000, kMostAfter);
+            return;
+        }
+        seen_ = id;
+        const Sent& s = sent_[id % kRing];
+        if (s.id != id || !s.done) return;
+        // How long after the GPU is done with it a picture can be on screen: no longer than this one took, and, if it came
+        // later than asked for, more than what would have got it on the refresh before. More is safer: up faster than down.
+        // One that waited for its refresh says neither, so what a busy moment added goes away by itself, down to what's usual.
+        const int64_t took = at - s.done;
+        if (after_ > took) after_ -= std::min<int64_t>(after_ - took, 20'000);
+        else if (at > s.slot + refresh_ / 2 && after_ < took - refresh_) after_ += std::min<int64_t>(took - refresh_ - after_, 1'000'000);
+        else if (after_ > kUsualAfter) after_ -= std::min<int64_t>(after_ - kUsualAfter, 40'000);
+        after_ = std::clamp<int64_t>(after_, 2'000'000, kMostAfter);
+    }
+    int64_t after_ns() const { return after_; }
+
+private:
+    static constexpr uint32_t kRing = 64;
+    static constexpr int kWorks = 15, kEarly = 15;
+    static constexpr int64_t kFreshNs = 400'000'000, kUsualAfter = 16'000'000, kMostAfter = 40'000'000;
+    struct Sent {
+        uint32_t id = 0;
+        int64_t ns = 0, done = 0, slot = 0;
+    };
+    // The refresh nearest t
+    int64_t on_grid(int64_t t) const {
+        const int64_t d = t - phase_, r = refresh_;
+        return phase_ + (d >= 0 ? (d + r / 2) / r : -((-d + r / 2) / r)) * r;
+    }
+    Sent sent_[kRing];
+    int64_t work_[kWorks] = {};
+    int64_t refresh_ = 0, phase_ = 0, last_ = 0, real_ = 0, after_ = kUsualAfter;
+    uint32_t current_ = 0, seen_ = 0;  // (seen_: the newest generated one on screen)
+    int works_ = 0, early_ = 0, misfit_ = 0;
+};
+FrameSlots g_frame_slots;
+
 // El real tiene que salir un refresco después de que salga el generado, y el generado sale cuando la GPU lo acaba
 // (detrás del frame del juego): desde que se manda hasta que se ve pasan L ms, que dependen de la carga. Se mide L con
 // los tiempos de presentación pasados (VK_GOOGLE_display_timing) y el real se pide para "mandado + 16,7 + L - 1"; si
@@ -369,7 +522,11 @@ int64_t live_margin_ns() {
 class LsfgPacer {
 public:
     int64_t margin_ns(VkDevice device, VkSwapchainKHR swapchain) {
+        read_past(device, swapchain);
         if (const int64_t fixed = live_margin_ns(); fixed >= 0) return fixed;
+        return std::max<int64_t>(latency_ns_ - 1000000, 2000000);
+    }
+    void read_past(VkDevice device, VkSwapchainKHR swapchain) {
         if (!get_past_) get_past_ = reinterpret_cast<PFN_vkGetPastPresentationTimingGOOGLE>(
                             vkGetDeviceProcAddr(device, "vkGetPastPresentationTimingGOOGLE"));
         if (get_past_) {
@@ -380,7 +537,6 @@ public:
             if (n && get_past_(device, swapchain, &n, past) >= 0)
                 for (uint32_t k = 0; k < n; k++) note(past[k]);
         }
-        return std::max<int64_t>(latency_ns_ - 1000000, 2000000);
     }
     // done_ns: when NvnSubmit was done with the frame of the real picture behind it (frame_probe.h)
     void queued_generated(uint32_t id, int64_t ns, int64_t done_ns) { sent_[id % kRing] = {id, ns, done_ns, 0}; }
@@ -392,10 +548,14 @@ private:
         int64_t ns = 0, done_ns = 0, seen_ns = 0;
     };
     void note(const VkPastPresentationTimingGOOGLE& t) {
+        g_screen_times.shown(t.presentID, static_cast<int64_t>(t.actualPresentTime), static_cast<int64_t>(t.earliestPresentTime));
+        g_frame_slots.shown(t.presentID, static_cast<int64_t>(t.actualPresentTime));
         if (!(t.presentID & 1)) {  // un real: ¿se vio el generado de delante?
             const uint32_t g = t.presentID - 1;
+            if (g > 2 && last_seen_r_ && last_seen_r_ < g - 1) nvn::probe::add(nvn::probe::kSeenRealDropped, 1'000'000ull * ((g - 1 - last_seen_r_) / 2));
             if (const Sent& s = sent_[g % kRing]; s.id == g && t.actualPresentTime) {
                 const int64_t at = static_cast<int64_t>(t.actualPresentTime);
+                last_seen_r_ = t.presentID;
                 if (at > s.done_ns) nvn::probe::add(nvn::probe::kSeenReal, static_cast<uint64_t>(at - s.done_ns));
                 if (s.seen_ns && at > s.seen_ns) nvn::probe::add(nvn::probe::kSeenGap, static_cast<uint64_t>(at - s.seen_ns));
             }
@@ -416,7 +576,7 @@ private:
     }
     PFN_vkGetPastPresentationTimingGOOGLE get_past_ = nullptr;
     Sent sent_[kRing];
-    uint32_t last_seen_g_ = 0, dropped_ = 0;
+    uint32_t last_seen_g_ = 0, last_seen_r_ = 0, dropped_ = 0;
     int64_t latency_ns_ = 12000000;
 };
 LsfgPacer g_lsfg_pacer;
@@ -1049,10 +1209,14 @@ void show(nvn::Window& w, nvn::Texture* t, const nvn::PresentSource* source, uin
         std::chrono::steady_clock::now().time_since_epoch()).count());
     // LSFG 2x encendido: antes del real, el frame intermedio (lsfg/framegen.cpp).
     uint32_t generated_id = 0;
-    const int64_t generated_ns = lsfg::present_generated(w, t, &generated_id, source, frame);
-    if (generated_ns)
-        g_lsfg_pacer.queued_generated(generated_id, generated_ns,
-                                      std::chrono::duration_cast<std::chrono::nanoseconds>(done_at.time_since_epoch()).count());
+    const int64_t generated_ns = lsfg::present_generated(w, t, &generated_id, source, frame, [](uint32_t id, int64_t now, int64_t refresh) {
+        if (NVN_FLAG("no_frame_slots") || live_margin_ns() >= 0) return int64_t{0};
+        return g_frame_slots.plan(id, now, refresh, g_frame_period_ns.load(std::memory_order_relaxed));
+    });
+    const int64_t done_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(done_at.time_since_epoch()).count();
+    if (generated_ns) g_lsfg_pacer.queued_generated(generated_id, generated_ns, done_ns);
+    g_screen_times.margin_ns = g_frame_slots.after_ns();
+    g_screen_times.frame(frame, done_ns, generated_id, generated_ns);
     PresentSlot& slot = g_presenter.slots[g_presenter.next];
     g_presenter.next = (g_presenter.next + 1) % kPresentSlots;
 
@@ -1181,6 +1345,7 @@ void show(nvn::Window& w, nvn::Texture* t, const nvn::PresentSource* source, uin
         when.presentID = generated_id + 1;  // par: el real detrás del generado generated_id
         when.desiredPresentTime =
             static_cast<uint64_t>(generated_ns + lsfg::spacing_ns() + g_lsfg_pacer.margin_ns(c->device, w.swapchain));
+        if (const int64_t at = g_frame_slots.real(generated_id)) when.desiredPresentTime = static_cast<uint64_t>(at);
         times.swapchainCount = 1;
         times.pTimes = &when;
         pi.pNext = &times;
@@ -1200,6 +1365,10 @@ void show(nvn::Window& w, nvn::Texture* t, const nvn::PresentSource* source, uin
             vk_queue_mutex().lock_now();  // (after its own submit, above: slot.rendered)
         }
         std::lock_guard queue_lock(vk_queue_mutex(), std::adopt_lock);
+        const int64_t handed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                      std::chrono::steady_clock::now().time_since_epoch()).count();
+        g_screen_times.real(done_ns, handed_ns, static_cast<int64_t>(when.desiredPresentTime));
+        if (generated_ns) g_frame_slots.handed_real(generated_id, handed_ns);
         vkQueuePresentKHR(c->queue, &pi);
     }
     lsfg::presented(source ? slot.done : VK_NULL_HANDLE);
